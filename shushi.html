@@ -192,7 +192,9 @@ function buildItems(){
     if(a.excluded){items.push({k,excluded:true});return} // 売上に数えない予約（予約ごとに設定）
     const id='adj:'+a.code,m=manual[id];
     const amount=m??(alt?Math.round(a.payout/diff(a.checkin,a.checkout)*diff(ci,co)):a.payout);
-    const it={src:'airbnb',id,k,checkin:ci,checkout:co,amount,kind:m!=null?'manual':alt?'changed':'auto',guest:a.guest||'',
+    // 人数の変更（2026-12-12追加）：変更のメールに金額がないため、印を付けて実際の金額を入れてもらう
+    const guests=(D.events||[]).some(e=>e.kind==='guests'&&e.name===a.code);
+    const it={src:'airbnb',id,k,checkin:ci,checkout:co,amount,kind:m!=null?'manual':alt?'changed':guests?'guests':'auto',guest:a.guest||'',
       orig:alt?{checkin:a.checkin,checkout:a.checkout,payout:a.payout}:null,code:a.code,cancelled:a.cancelled||!!r?.cancelled};
     if(!it.cancelled){const v=stayCheck(it,!!r);it.proof=v.proof;it.unverified=a.verified===true?false:a.verified===false?true:!v.ok;it.forced=a.verified!=null}
     items.push(it);
@@ -266,7 +268,7 @@ function calc(m,items=buildItems()){
   return {live,cxl,unv,reviews,five,income,air,bk,nights,days,cleanN,unassigned,extra,cleaningAuto,cleaning,rent,wifi,fm,util,expense:rent+wifi+cleaning+util};
 }
 
-const TAG={auto:['auto','自動'],wait:['est','見込み・メール待ち'],est:['est','見込み'],manual:['man','手入力'],changed:['est','日程変更・見込み'],invoice:['auto','請求書で確定'],quote:['est','見込み']};
+const TAG={auto:['auto','自動'],wait:['est','見込み・メール待ち'],est:['est','見込み'],manual:['man','手入力'],changed:['est','日程変更・見込み'],guests:['est','人数変更・金額未確認'],invoice:['auto','請求書で確定'],quote:['est','見込み']};
 function incomeLine(i){
   const n=diff(i.checkin,i.checkout),t=TAG[i.kind];
   const edit=`<label class="inp note">実際の金額<input type="number" min="0" step="1" inputmode="numeric" id="bk-${h(i.id)}" data-bk="${h(i.id)}" value="${i.kind==='manual'?i.amount:''}" placeholder="${i.amount}"></label>`;
@@ -275,7 +277,9 @@ function incomeLine(i){
     :i.src==='booking'&&i.quote?`予約番号 ${h(i.res||'')}。問い合わせ・予約リクエストのメールの合計料金${yen(i.quote)}から、Booking.comの手数料（${Math.round((1-i.rate)*1000)/10}%）を引いた見込みです。翌月はじめの請求書が届くと実際の金額に変わります。`
     :i.src==='booking'?`予約番号 ${h(i.res||'')}。この予約の問い合わせ・予約リクエストのメールが見つからないため、1泊×Airbnbの1泊平均で見込みを出しています。翌月はじめの請求書が届くと実際の金額に変わります。`
     :o?`日程が変わりました（元は${md(o.checkin)}〜${md(o.checkout)}・${diff(o.checkin,o.checkout)}泊で${yen(o.payout)}）。変更のメールには金額がないため、1泊あたりの受取額で計算しています。`
-    :i.kind==='manual'?'金額を手入力しています。空にすると自動に戻ります。':'';
+    :i.kind==='guests'?'宿泊人数が変わりました。変更のメールには金額がないため、予約時の金額のままです。Airbnbの予約画面の金額を入れてください。'
+    :i.kind==='manual'?'金額を手入力しています。空にすると自動に戻ります。'
+    :i.kind==='auto'&&i.src==='airbnb'?'予約確定メールの金額です。人数変更などで変わったときは入れ直してください。':'';
   return `<div class="line${i.cancelled?' cxl':''}">
    <div class="what"><span class="chip ${i.src}">${SRC[i.src]}</span><span class="dates">${i.id?.startsWith('inv:')?(+i.checkin.slice(5,7))+'月分の請求書':i.nightsUnknown?md(i.checkin)+'〜':md(i.checkin)+'〜'+md(i.checkout)}</span><span class="note">${i.nightsUnknown?(i.id?.startsWith('inv:')?'':'泊数不明'):n+'泊'}</span>
     ${i.cancelled?'<span class="tag cxl">キャンセル</span>':i.unverified?'<span class="tag cxl">宿泊の確認なし</span>':`<span class="tag ${t[0]}">${t[1]}</span>`}
