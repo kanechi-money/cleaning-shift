@@ -65,6 +65,10 @@ input[type=number],input[type=text],input[type=email],input[type=password],input
 .tag.est{background:var(--warn-soft);color:var(--warn)}
 .tag.man{background:var(--accent-soft);color:var(--accent)}
 .tag.cxl{background:var(--danger-soft);color:var(--danger)}
+.line.warn{background:var(--danger-soft);box-shadow:inset 4px 0 0 var(--danger)}
+.line.warn .dates,.line.warn .amt{color:var(--danger)}
+.warnmsg{grid-column:1/-1;order:9;font-size:.82rem;font-weight:700;color:var(--danger)}
+.warnsum{color:var(--danger);font-weight:700}
 .tag.rev{background:var(--accent-soft);color:var(--accent)}
 .revsum b{font-family:var(--font-num);color:var(--ink)}
 .tag.star{background:var(--warn-soft);color:var(--warn);letter-spacing:.02em}
@@ -288,6 +292,14 @@ const TAG={auto:['auto','自動'],wait:['est','見込み・メール待ち'],est
 const FIX_OPEN=new Set();
 const fixBox=(id,inner)=>inner?`<details class="fix" data-fix="${h(id)}"${FIX_OPEN.has(id)?' open':''}><summary>直す</summary><div class="fixin">${inner}</div></details>`:'';
 document.addEventListener('toggle',e=>{const d=e.target;if(d.dataset?.fix){d.open?FIX_OPEN.add(d.dataset.fix):FIX_OPEN.delete(d.dataset.fix)}},true);
+// うまく反映されていない行：赤くして、何をすればよいかを出す（2026-12-13）
+function warnOf(i){
+  if(i.cancelled||i.unverified||i.id?.startsWith('inv:'))return '';
+  if(i.nightsUnknown)return '泊数が分かりません。「直す」からチェックアウト日を入れてください。';
+  if(i.kind==='guests')return '人数が変わりました。「直す」からAirbnbの予約画面の金額を入れてください。';
+  if(i.kind==='wait')return 'Airbnbの予約確定メールがまだ取り込めていないため、金額は1泊平均の見込みです。';
+  return '';
+}
 function incomeLine(i){
   const n=diff(i.checkin,i.checkout),t=TAG[i.kind];
   const edit=`<label class="inp note">実際の金額<input type="text" inputmode="text" id="bk-${h(i.id)}" data-bk="${h(i.id)}" value="${i.kind==='manual'?i.amount-(i.cash||0):''}" placeholder="${i.amount-(i.cash||0)}"></label>`;
@@ -303,13 +315,15 @@ function incomeLine(i){
      <button class="btn ghost small" data-bkuse="${h(i.id)}" hidden>この金額にする</button></div>`:'';
   const o=i.orig||null;
   const why=i.kind==='invoice'?(i.amount?`${md(i.checkin).replace(/\(.\)/,'')}の月の請求書：客室売上${yen(i.inv.room)} − 手数料${yen(i.inv.commission)} − 決済手数料${yen(i.inv.fee||0)}。予約ごとの金額は請求書にないため、この月のBooking.comの請求額を、予約ごとの見込み金額の割合で分けています。`:'この月の請求書の合計に含まれています。')
+    :i.src==='booking'&&i.kind==='manual'?`予約番号 ${h(i.res||'')}。金額を手入力しています${i.outEdited?'・チェックアウト日を直しています':''}。翌月はじめの請求書が届くと請求書の金額に変わります。`
     :i.src==='booking'&&i.quote?`予約番号 ${h(i.res||'')}。問い合わせ・予約リクエストのメールの合計料金${yen(i.quote)}から、Booking.comの手数料（${Math.round((1-i.rate)*1000)/10}%）を引いた見込みです。翌月はじめの請求書が届くと実際の金額に変わります。`
     :i.src==='booking'?`予約番号 ${h(i.res||'')}。この予約の問い合わせ・予約リクエストのメールが見つからないため、1泊×Airbnbの1泊平均で見込みを出しています。翌月はじめの請求書が届くと実際の金額に変わります。`
     :o?`日程が変わりました（元は${md(o.checkin)}〜${md(o.checkout)}・${diff(o.checkin,o.checkout)}泊で${yen(o.payout)}）。変更のメールには金額がないため、1泊あたりの受取額で計算しています。`
     :i.kind==='guests'?'宿泊人数が変わりました。変更のメールには金額がないため、予約時の金額のままです。Airbnbの予約画面の金額を入れてください。'
     :i.kind==='manual'?'金額を手入力しています。空にすると自動に戻ります。'
     :'';
-  return `<div class="line${i.cancelled?' cxl':''}">
+  const warn=warnOf(i);
+  return `<div class="line${i.cancelled?' cxl':''}${warn?' warn':''}">${warn?`<div class="warnmsg">${warn}</div>`:''}
    <div class="what"><span class="chip ${i.src}">${SRC[i.src]}</span><span class="dates">${i.id?.startsWith('inv:')?(+i.checkin.slice(5,7))+'月分の請求書':i.nightsUnknown?md(i.checkin)+'〜':md(i.checkin)+'〜'+md(i.checkout)}</span><span class="note">${i.nightsUnknown?(i.id?.startsWith('inv:')?'':'泊数不明'):n+'泊'}</span>
     ${i.cancelled?'<span class="tag cxl">キャンセル</span>':i.unverified?'<span class="tag cxl">宿泊の確認なし</span>':`<span class="tag ${t[0]}">${t[1]}</span>`}
     ${i.review?`<span class="tag rev">口コミ</span>${i.review.stars?`<span class="tag star">${'★'.repeat(i.review.stars)}${i.review.stars}</span>`:'<span class="tag rev">星はまだ非公開</span>'}`:''}</div>
@@ -406,6 +420,7 @@ function render(){
    <div class="tot"><span>支出</span><b>${yen(c.expense)}</b></div>
    <div class="tot profit"><span>収支</span><b class="${profit<0?'neg':''}">${yen(profit)}</b><small class="margin">利益率 ${c.income?(profit/c.income*100).toFixed(1)+'%':'—'}</small></div>
   </div>
+  <p class="note" style="margin:0">宿泊 <b>${c.nights}</b>泊／${c.days}日（稼働率 ${(c.nights/c.days*100).toFixed(1)}%）${(()=>{const n=c.live.filter(warnOf).length;return n?`　<span class="warnsum">直しが必要な予約が${n}件あります（赤い行）</span>`:''})()}</p>
   <p class="note revsum" style="margin:0">口コミ <b>${c.reviews}</b>件・★5 <b>${c.five}</b>件（この月にチェックアウトした予約）</p>
   <p class="note" style="margin:0">売上はチェックアウト日の月で数えています（Airbnbの月ごとの収入と同じ数え方）。${c.live.some(i=>i.kind!=='auto'&&i.kind!=='manual')?'「見込み」を含みます。':''}</p>
 
