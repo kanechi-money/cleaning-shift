@@ -245,8 +245,22 @@ function buildItems(){
       amount:(m??est)+cash,kind:m!=null?'manual':total?'quote':'est',cancelled:b.status==='cancelled'});
   });
   // Booking.comの売上を数えない月（2026-11-05 オーナー指示：10月のBooking.comは全部入れない）
-  return items.filter(i=>!i.excluded&&!(i.src==='booking'&&BK_SKIP.includes(i.checkout.slice(0,7))));
+  const out=items.filter(i=>!i.excluded&&!(i.src==='booking'&&BK_SKIP.includes(i.checkout.slice(0,7))));
+  // Booking.comは請求書が届いた月なら、請求書の客室売上から手数料を引いた額を正とする。
+  // 請求書は本当のチェックアウト日の月ごとなので、売上の月（revMonth）とは別に、チェックアウト日の月で分ける
+  Object.values(D.invoices||{}).forEach(inv=>{
+    const M=inv.month;if(BK_SKIP.includes(M))return;
+    const net=inv.room-inv.commission-(inv.fee||0);
+    const bkLive=out.filter(i=>i.src==='booking'&&!i.cancelled&&!i.unverified&&i.checkout.startsWith(M));
+    if(!bkLive.length){out.push({src:'booking',kind:'invoice',checkin:M+'-01',checkout:M+'-02',nightsUnknown:true,amount:net,inv,id:'inv:'+M});return}
+    // 請求書の合計を、予約ごとの見込み金額の割合で分ける（合計は請求書と1円まで同じ）。現金で受け取った延泊代は請求書に入らないので足したまま
+    const own=i=>(i.amount||0)-(i.cash||0),base=bkLive.reduce((s,i)=>s+own(i),0);let left=net;
+    bkLive.forEach((i,n)=>{const a=n===bkLive.length-1?left:Math.round(net*(base?own(i)/base:1/bkLive.length));left-=a;i.amount=a+(i.cash||0);i.kind='invoice';i.inv=inv});
+  });
+  return out;
 }
+// 売上の月：チェックアウト日の月。ただし1日チェックアウトは前の月（最後に泊まった夜の月。2026-12-13 オーナー指示）
+const revMonth=i=>add(i.checkout,-1).slice(0,7);
 const BK_SKIP=['2026-10'];
 // Booking.comの受取額の割合（いちばん新しい請求書の「客室売上−手数料−決済手数料」÷客室売上）。請求書がなければ85%
 function bkNetRate(){
@@ -255,20 +269,14 @@ function bkNetRate(){
 }
 
 function calc(m,items=buildItems()){
-  // 売上はチェックアウト日の月で数える（Airbnbの「◯月のホスティング収入」、Booking.comの請求書と同じ数え方）
-  const inMonth=items.filter(i=>i.checkout.startsWith(m)).sort((a,b)=>a.checkin<b.checkin?-1:1);
+  // 売上はチェックアウト日の月で数える。1日チェックアウトは前の月（revMonth）
+  const inMonth=items.filter(i=>revMonth(i)===m).sort((a,b)=>a.checkin<b.checkin?-1:1);
   const live=inMonth.filter(i=>!i.cancelled&&!i.unverified),cxl=inMonth.filter(i=>i.cancelled),unv=inMonth.filter(i=>!i.cancelled&&i.unverified);
   live.forEach(i=>{if(i.src==='airbnb')i.review=reviewOf(i)});
   const reviews=live.filter(i=>i.review).length,five=live.filter(i=>i.review?.stars===5).length;
   const sum=l=>l.reduce((s,i)=>s+(i.amount||0),0);
-  // Booking.comは請求書が届いた月なら、請求書の客室売上から手数料を引いた額を正とする
-  const inv=BK_SKIP.includes(m)?null:D.invoices?.[m];
-  const bkLive=live.filter(i=>i.src==='booking');
-  // 請求書の合計を、予約ごとの見込み金額の割合で分ける（合計は請求書と1円まで同じ）
-  if(inv){const net=inv.room-inv.commission-(inv.fee||0),own=i=>(i.amount||0)-(i.cash||0),base=bkLive.reduce((s,i)=>s+own(i),0);let left=net;
-    bkLive.forEach((i,n)=>{const a=n===bkLive.length-1?left:Math.round(net*(base?own(i)/base:1/bkLive.length));left-=a;i.amount=a+(i.cash||0);i.kind='invoice';i.inv=inv})}
-  if(inv&&!bkLive.length)live.push({src:'booking',kind:'invoice',checkin:m+'-01',checkout:m+'-02',nightsUnknown:true,amount:inv.room-inv.commission-(inv.fee||0),inv,id:'inv:'+m});
-  const air=sum(live.filter(i=>i.src==='airbnb')),bk=inv&&!bkLive.length?inv.room-inv.commission-(inv.fee||0):sum(bkLive),income=air+bk;
+  // Booking.comの請求書の金額は buildItems で入れてある
+  const air=sum(live.filter(i=>i.src==='airbnb')),bk=sum(live.filter(i=>i.src==='booking')),income=air+bk;
   // 宿泊日数はその月に泊まった夜の数（月をまたぐ予約は月ごとに分ける）
   const first=m+'-01',d=new Date(first+'T00:00');d.setMonth(d.getMonth()+1);const next=ymd(d);
   const days=diff(first,next);
@@ -422,7 +430,7 @@ function render(){
   </div>
   <p class="note" style="margin:0">宿泊 <b>${c.nights}</b>泊／${c.days}日（稼働率 ${(c.nights/c.days*100).toFixed(1)}%）${(()=>{const n=c.live.filter(warnOf).length;return n?`　<span class="warnsum">直しが必要な予約が${n}件あります（赤い行）</span>`:''})()}</p>
   <p class="note revsum" style="margin:0">口コミ <b>${c.reviews}</b>件・★5 <b>${c.five}</b>件（この月にチェックアウトした予約）</p>
-  <p class="note" style="margin:0">売上はチェックアウト日の月で数えています（Airbnbの月ごとの収入と同じ数え方）。${c.live.some(i=>i.kind!=='auto'&&i.kind!=='manual')?'「見込み」を含みます。':''}</p>
+  <p class="note" style="margin:0">売上はチェックアウト日の月で数えています（1日チェックアウトは前の月）。${c.live.some(i=>i.kind!=='auto'&&i.kind!=='manual')?'「見込み」を含みます。':''}</p>
 
   <section class="sect"><h2><span>売上（${c.live.length}件）</span><span class="num">${yen(c.income)}</span></h2>
    <div class="ledger">${c.live.map(incomeLine).join('')||'<p class="empty">この月にチェックアウトする予約はありません。</p>'}</div>
