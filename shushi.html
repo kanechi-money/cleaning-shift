@@ -315,8 +315,8 @@ function incomeLine(i){
      <label class="inp note">直接受け取った延泊代<input type="text" inputmode="text" data-bkcash="${h(i.id)}" value="${i.cash||''}" placeholder="例 9914" style="width:7em"></label>
      <span class="note">${i.cash?`現金などで受け取った${yen(i.cash)}を足しています（Booking.comの請求書には入りません）`:'延泊分を現金などBooking.comを通さずに受け取ったときに入れてください'}</span></div>`:'';
   const bkcalc=i.src==='booking'&&i.kind!=='invoice'&&i.id?`<div class="bkcalc">
-     <label class="inp note">チェックアウト日<input type="date" data-bkout="${h(i.id)}" min="${add(i.checkin,1)}" value="${i.nightsUnknown?'':i.checkout}" style="width:10.5em"></label>
-     <span class="note">${i.outEdited?'延泊・短縮で直しています（空にすると元に戻ります）':'延泊・短縮したときは日付を直してください'}</span></div>
+     <label class="inp note">泊数<select data-bkout="${h(i.id)}">${i.nightsUnknown?'<option value="" selected>選んでください</option>':i.outEdited?'<option value="">元に戻す</option>':''}${Array.from({length:14},(_,k)=>{const co=add(i.checkin,k+1);return `<option value="${co}"${!i.nightsUnknown&&co===i.checkout?' selected':''}>${k+1}泊（${md(co)}チェックアウト）</option>`}).join('')}</select></label>
+     <span class="note">${i.outEdited?'延泊・短縮で直しています':'延泊・短縮したときは泊数を直してください'}</span></div>
      <div class="bkcalc">
      <label class="inp note">ゲストの支払い額<input type="text" inputmode="text" data-bkcalc="${h(i.id)}" data-rate="${i.rate||bkNetRate()}" value="${i.quote||''}" placeholder="例 16300+15000"></label>
      <span class="note" data-bkcalc-out="${h(i.id)}">延泊したときは「+延泊分の料金」を足すと、手数料を引いた受取額を計算します。</span>
@@ -505,6 +505,7 @@ document.addEventListener('change',e=>{
   else if(el.dataset.bk)saveBooking(el.dataset.bk,el);
   else if(el.dataset.bkcash!=null&&el.dataset.bkcash!==''){const n=el.value===''?0:calcExpr(el.value);if(n==null){toast('金額を計算できません');return}
     saveManual(el.dataset.bkcash,{gross:Math.round(n)||null},n?'延泊代を足しました':'延泊代を消しました')}
+  else if(el.dataset.bkout&&el.value&&!(el.value>(buildItems().find(x=>x.id===el.dataset.bkout)?.checkin||''))){toast('チェックイン日より後の日を選んでください');render()}
   else if(el.dataset.bkout)saveManual(el.dataset.bkout,{checkout:el.value||null},el.value?'チェックアウト日を直しました':'元の日付に戻しました');
   else if(el.id==='s-rent')saveSetting({rent:Math.max(0,Math.round(+el.value||0))});
   else if(el.id==='s-start'&&el.value)saveSetting({rent_start:el.value});
