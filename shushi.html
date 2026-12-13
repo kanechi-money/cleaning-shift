@@ -71,6 +71,11 @@ input[type=number],input[type=text],input[type=email],input[type=password],input
 .cxl .amt,.cxl .dates{text-decoration:line-through;color:var(--muted)}
 .inp{display:flex;align-items:center;gap:6px}
 .inp input{width:8.5em;text-align:right;font-family:var(--font-num)}
+.fix{margin-top:4px}
+.fix summary{display:inline-block;cursor:pointer;list-style:none;font-size:.8rem;color:var(--muted);border:1px solid var(--line,#ccc);border-radius:999px;padding:1px 10px}
+.fix summary::-webkit-details-marker{display:none}
+.fix[open] summary{color:inherit}
+.fixin{display:grid;gap:6px;margin-top:6px}
 .bkcalc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-top:6px}
 .bkcalc input{width:11em}
 .empty{padding:14px;color:var(--muted);margin:0}
@@ -280,6 +285,9 @@ function calc(m,items=buildItems()){
 }
 
 const TAG={auto:['auto','自動'],wait:['est','見込み・メール待ち'],est:['est','見込み'],manual:['man','手入力'],changed:['est','日程変更・見込み'],guests:['est','人数変更・金額未確認'],invoice:['auto','請求書で確定'],quote:['est','見込み']};
+const FIX_OPEN=new Set();
+const fixBox=(id,inner)=>inner?`<details class="fix" data-fix="${h(id)}"${FIX_OPEN.has(id)?' open':''}><summary>直す</summary><div class="fixin">${inner}</div></details>`:'';
+document.addEventListener('toggle',e=>{const d=e.target;if(d.dataset?.fix){d.open?FIX_OPEN.add(d.dataset.fix):FIX_OPEN.delete(d.dataset.fix)}},true);
 function incomeLine(i){
   const n=diff(i.checkin,i.checkout),t=TAG[i.kind];
   const edit=`<label class="inp note">実際の金額<input type="text" inputmode="text" id="bk-${h(i.id)}" data-bk="${h(i.id)}" value="${i.kind==='manual'?i.amount-(i.cash||0):''}" placeholder="${i.amount-(i.cash||0)}"></label>`;
@@ -300,7 +308,7 @@ function incomeLine(i){
     :o?`日程が変わりました（元は${md(o.checkin)}〜${md(o.checkout)}・${diff(o.checkin,o.checkout)}泊で${yen(o.payout)}）。変更のメールには金額がないため、1泊あたりの受取額で計算しています。`
     :i.kind==='guests'?'宿泊人数が変わりました。変更のメールには金額がないため、予約時の金額のままです。Airbnbの予約画面の金額を入れてください。'
     :i.kind==='manual'?'金額を手入力しています。空にすると自動に戻ります。'
-    :i.kind==='auto'&&i.src==='airbnb'?'予約確定メールの金額です。人数変更などで変わったときは入れ直してください。':'';
+    :'';
   return `<div class="line${i.cancelled?' cxl':''}">
    <div class="what"><span class="chip ${i.src}">${SRC[i.src]}</span><span class="dates">${i.id?.startsWith('inv:')?(+i.checkin.slice(5,7))+'月分の請求書':i.nightsUnknown?md(i.checkin)+'〜':md(i.checkin)+'〜'+md(i.checkout)}</span><span class="note">${i.nightsUnknown?(i.id?.startsWith('inv:')?'':'泊数不明'):n+'泊'}</span>
     ${i.cancelled?'<span class="tag cxl">キャンセル</span>':i.unverified?'<span class="tag cxl">宿泊の確認なし</span>':`<span class="tag ${t[0]}">${t[1]}</span>`}
@@ -308,7 +316,8 @@ function incomeLine(i){
    <div class="amt">${yen(i.amount||0)}</div>
    ${i.unverified?`<div class="sub">予約確定のメールはありますが、到着リマインダー・レビュー依頼・口コミ・予約カレンダーのどれにも記録がないため、売上に入れていません（キャンセルのメールが届かなかった予約の可能性があります）。確認コード ${h(i.code)}${i.guest?`・${h(i.guest)}さん`:''}<button class="btn ghost small" data-verify="${h(i.code)}" data-v="1">泊まったので売上に入れる</button></div>`
     :!i.cancelled&&i.forced&&i.src==='airbnb'?`<div class="sub">手動で「泊まった」にしています。<button class="btn ghost small" data-verify="${h(i.code)}" data-v="">元に戻す</button></div>`
-    :!i.cancelled&&why&&i.id?`<div class="sub">${why}${i.kind==='invoice'?cashEdit:edit+bkcalc+cashEdit}</div>`:''}
+    :!i.cancelled&&i.id&&!i.id.startsWith('inv:')&&(why||i.src==='airbnb')?`<div class="sub">${why}${fixBox(i.id,i.kind==='invoice'?cashEdit:edit+bkcalc+cashEdit)}</div>`
+    :!i.cancelled&&why?`<div class="sub">${why}</div>`:''}
   </div>`;
 }
 function utilLine(k,label){
