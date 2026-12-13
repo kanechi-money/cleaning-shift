@@ -179,7 +179,9 @@ function reviewOf(it){
 /* 予約と金額を突き合わせて、売上・キャンセルの行を作る */
 function buildItems(){
   const amts=D.amounts.filter(a=>a.source==='airbnb'&&a.checkin);
-  const manual=Object.fromEntries(D.amounts.filter(a=>a.source==='booking_manual').map(a=>[a.code,a.payout]));
+  const manual=Object.fromEntries(D.amounts.filter(a=>a.source==='booking_manual'&&a.payout!=null).map(a=>[a.code,a.payout]));
+  // 延泊・短縮でアプリから直したチェックアウト日（Booking.com。2026-12-13追加）
+  const manualOut=Object.fromEntries(D.amounts.filter(a=>a.source==='booking_manual'&&a.checkout).map(a=>[a.code,a.checkout]));
   const key=(a,b)=>a+'|'+b;
   const resAir={};D.res.filter(r=>r.source==='airbnb').forEach(r=>{resAir[key(r.checkin,r.checkout)]=r});
   const used=new Set(),items=[];
@@ -221,9 +223,12 @@ function buildItems(){
     const limit=b.mail_at?new Date(b.mail_at).getTime()+864e5:Infinity; // 予約より前（同日のずれは1日まで）に届いたもの
     const q=quotes.filter(e=>e.checkin===b.checkin&&(!e.mail_at||new Date(e.mail_at).getTime()<=limit))
       .sort((x,y)=>(x.mail_at||'')<(y.mail_at||'')?1:-1)[0];
-    const total=q?Number(q.name)||0:0,nights=q?diff(q.checkin,q.checkout):1;
-    const est=total?Math.round(total*rate):Math.round(avg*nights);
-    items.push({src:'booking',id,res:b.res_id,checkin:b.checkin,checkout:q?q.checkout:add(b.checkin,1),nightsUnknown:!q,quote:total||null,rate,
+    const total=q?Number(q.name)||0:0,qNights=q?diff(q.checkin,q.checkout):1;
+    const out=manualOut[id]&&manualOut[id]>b.checkin?manualOut[id]:null;
+    const checkout=out||(q?q.checkout:add(b.checkin,1)),nights=diff(b.checkin,checkout);
+    // 泊数を直したときは、1泊あたりの見込み×直した泊数
+    const est=total?Math.round(total*rate/qNights*nights):Math.round(avg*nights);
+    items.push({src:'booking',id,res:b.res_id,checkin:b.checkin,checkout,nightsUnknown:!q&&!out,outEdited:!!out,quote:total||null,rate,
       amount:m??est,kind:m!=null?'manual':total?'quote':'est',cancelled:b.status==='cancelled'});
   });
   // Booking.comの売上を数えない月（2026-11-05 オーナー指示：10月のBooking.comは全部入れない）
@@ -275,6 +280,9 @@ function incomeLine(i){
   const n=diff(i.checkin,i.checkout),t=TAG[i.kind];
   const edit=`<label class="inp note">実際の金額<input type="text" inputmode="text" id="bk-${h(i.id)}" data-bk="${h(i.id)}" value="${i.kind==='manual'?i.amount:''}" placeholder="${i.amount}"></label>`;
   const bkcalc=i.src==='booking'&&i.kind!=='invoice'&&i.id?`<div class="bkcalc">
+     <label class="inp note">チェックアウト日<input type="date" data-bkout="${h(i.id)}" min="${add(i.checkin,1)}" value="${i.nightsUnknown?'':i.checkout}" style="width:10.5em"></label>
+     <span class="note">${i.outEdited?'延泊・短縮で直しています（空にすると元に戻ります）':'延泊・短縮したときは日付を直してください'}</span></div>
+     <div class="bkcalc">
      <label class="inp note">ゲストの支払い額<input type="text" inputmode="text" data-bkcalc="${h(i.id)}" data-rate="${i.rate||bkNetRate()}" value="${i.quote||''}" placeholder="例 16300+15000"></label>
      <span class="note" data-bkcalc-out="${h(i.id)}">延泊したときは「+延泊分の料金」を足すと、手数料を引いた受取額を計算します。</span>
      <button class="btn ghost small" data-bkuse="${h(i.id)}" hidden>この金額にする</button></div>`:'';
@@ -426,14 +434,19 @@ function bkCalcShow(el){
   out.textContent=`${yen(Math.round(n))} − 手数料など${Math.round((1-rate)*1000)/10}% ＝ 受取額 ${yen(net)}`;
   btn.hidden=false;btn.dataset.amount=net;
 }
-async function saveBooking(id,el){
-  if(el.value===''){
+async function saveManual(id,patch,msg){
+  const old=D.amounts.find(a=>a.code===id)||{};
+  const row={code:id,source:'booking_manual',payout:old.payout??null,checkout:old.checkout??null,...patch,updated_at:new Date().toISOString()};
+  if(row.payout==null&&!row.checkout){
     D.amounts=D.amounts.filter(a=>a.code!==id);render();
-    const {error}=await sb.from('booking_amounts').delete().eq('code',id);toast(error?'保存できませんでした':'見込みに戻しました');return}
-  const n=calcExpr(el.value);if(n==null){toast('金額を計算できません。数字と + − × ÷ で入れてください');return}
-  const row={code:id,source:'booking_manual',payout:Math.max(0,Math.round(n)),updated_at:new Date().toISOString()};
+    const {error}=await sb.from('booking_amounts').delete().eq('code',id);toast(error?'保存できませんでした':msg);return}
   D.amounts=[...D.amounts.filter(a=>a.code!==id),row];render();
-  const {error}=await sb.from('booking_amounts').upsert(row);toast(error?'保存できませんでした':'保存しました');
+  const {error}=await sb.from('booking_amounts').upsert(row);toast(error?'保存できませんでした':msg);
+}
+async function saveBooking(id,el){
+  if(el.value==='')return saveManual(id,{payout:null},'見込みに戻しました');
+  const n=calcExpr(el.value);if(n==null){toast('金額を計算できません。数字と + − × ÷ で入れてください');return}
+  saveManual(id,{payout:Math.max(0,Math.round(n))},'保存しました');
 }
 async function saveSetting(patch){
   const map={rent:'rent',rent_start:'rentStart',wifi:'wifi',wifi_start:'wifiStart',initial_cost:'initial',paid_staff:'paid'};
@@ -451,6 +464,7 @@ document.addEventListener('change',e=>{
   const el=e.target;
   if(el.dataset.util)saveUtil(el.dataset.util,el);
   else if(el.dataset.bk)saveBooking(el.dataset.bk,el);
+  else if(el.dataset.bkout)saveManual(el.dataset.bkout,{checkout:el.value||null},el.value?'チェックアウト日を直しました':'元の日付に戻しました');
   else if(el.id==='s-rent')saveSetting({rent:Math.max(0,Math.round(+el.value||0))});
   else if(el.id==='s-start'&&el.value)saveSetting({rent_start:el.value});
   else if(el.id==='s-wifi')saveSetting({wifi:Math.max(0,Math.round(+el.value||0))});
