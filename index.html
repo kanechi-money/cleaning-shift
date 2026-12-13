@@ -193,9 +193,10 @@ async function loadAll(){
     sb.from('stock_low').select('*'),
     sb.from('extras').select('*'),
     sb.from('confirms').select('*'),
-    sb.rpc('taken_cleanings')]);
-  const bad=r.find(x=>x.error);if(bad){console.error(bad.error);toast('データを読み込めませんでした。通信を確認してください');return false}
-  const [st,pr,sec,pf,rs,cl,lw,ex,cf,tk]=r.map(x=>x.data);
+    sb.rpc('taken_cleanings'),
+    sb.from('reservations').select('*').eq('cancelled',true).eq('source','booking').gte('checkout',add(TODAY,-60))]);
+  const bad=r.slice(0,10).find(x=>x.error);if(r[10].error)console.warn(r[10].error);if(bad){console.error(bad.error);toast('データを読み込めませんでした。通信を確認してください');return false}
+  const [st,pr,sec,pf,rs,cl,lw,ex,cf,tk,old]=r.map(x=>x.data);
   const {data:{user}}=await sb.auth.getUser();
   NAMES=Object.fromEntries((pf||[]).map(p=>[p.id,p.name]));
   ME=(pf||[]).find(p=>p.id===user?.id)||null;
@@ -209,6 +210,24 @@ async function loadAll(){
   S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:r.source,checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0}));
   S.cleanings={};(cl||[]).forEach(c=>{S.cleanings[c.reservation_id]={...(c.data||{}),staffId:c.staff_id||'',doneAt:c.done_at||null}});
   (tk||[]).forEach(t=>{const id=typeof t==='string'?t:t.taken_cleanings;if(id&&!S.cleanings[id])S.cleanings[id]={staffId:'other',doneAt:null}});
+  // Booking.com は取り込みのたびに予約の番号（UID）が変わることがあり、そのたびに別の予約として作り直される。
+  // 同じ物件・同じ日程の「消えた古い行」から、人数・タオル追加・担当・清掃記録を引き継ぐ（2026-12-13）
+  const tw={};(old||[]).forEach(o=>(tw[o.property_id+'|'+o.checkin+'|'+o.checkout]??=[]).push(o));
+  const carryR=[],carryC=[];
+  S.reservations.filter(r=>r.source==='booking').forEach(r=>{
+    const L=(tw[r.propertyId+'|'+r.checkin+'|'+r.checkout]||[]).sort((a,b)=>(a.updated_at||'')<(b.updated_at||'')?1:-1);
+    if(!L.length)return;const fix={};
+    if(r.guests==null){const o=L.find(o=>o.guests!=null);if(o)r.guests=fix.guests=o.guests}
+    if(!r.towelAdd){const o=L.find(o=>o.towel_add);if(o)r.towelAdd=fix.towel_add=o.towel_add}
+    if(!S.cleanings[r.id]){const o=L.find(o=>S.cleanings[o.id]&&S.cleanings[o.id].staffId!=='other');if(o){S.cleanings[r.id]={...S.cleanings[o.id]};carryC.push(r.id)}}
+    if(Object.keys(fix).length)carryR.push([r.id,fix]);
+  });
+  if(ME?.role==='owner'){
+    carryR.forEach(([id,f])=>sb.from('reservations').update(f).eq('id',id).then(({error})=>error&&console.error(error)));
+    carryC.forEach(id=>sb.from('cleanings').upsert(cleaningRow(id)).then(({error})=>error&&console.error(error)));
+  }
+  // 延泊などで、オーナーが手で変えたチェックアウト日（清掃日）。予約の取り込みでは上書きされない
+  S.reservations.forEach(r=>{r.icalOut=r.checkout;const o=S.cleanings[r.id]?.out;if(o&&o>r.checkin)r.checkout=o});
   S.extras=(ex||[]).map(e=>({id:e.id,date:e.date,staffId:e.staff_id,amount:e.amount,note:e.note||''}));
   S.confirms={};(cf||[]).forEach(c=>{S.confirms[c.month+':'+c.staff_id]={at:c.at,total:c.total}});
   return true;
@@ -218,12 +237,13 @@ async function q(p,msg){
   if(error){console.error(error);toast(msg||'保存できませんでした。通信を確認してください');await loadAll();render();if(dlg.open)dlg.close();return false}
   return true;
 }
-function saveCleaning(rid,msg){
+function cleaningRow(rid){
   const c=S.cleanings[rid]||{};const data={};
-  ['shots','final','troubles'].forEach(k=>{if(c[k])data[k]=c[k]});
+  ['shots','final','troubles','out'].forEach(k=>{if(c[k])data[k]=c[k]});
   ['snapA','snapD','osnapA','osnapD'].forEach(k=>{if(k in c)data[k]=c[k]});
-  return q(sb.from('cleanings').upsert({reservation_id:rid,staff_id:c.staffId||null,done_at:c.doneAt||null,data,updated_at:new Date().toISOString()}),msg);
+  return {reservation_id:rid,staff_id:c.staffId||null,done_at:c.doneAt||null,data,updated_at:new Date().toISOString()};
 }
+function saveCleaning(rid,msg){return q(sb.from('cleanings').upsert(cleaningRow(rid)),msg)}
 async function upload(dataUrl){
   const blob=await (await fetch(dataUrl)).blob();
   const path=`p/${crypto.randomUUID()}.jpg`;
@@ -338,6 +358,12 @@ function grouped(list,fn){
 }
 
 /* ---------- owner ---------- */
+function staffOpts(x){
+  return S.staff.filter(s=>s.props.includes(x.r.propertyId)).map(s=>`<option value="${s.id}" ${x.c.staffId===s.id?'selected':''}>${h(s.name)}</option>`).join('')+(x.c.staffId&&!S.staff.some(s=>s.id===x.c.staffId&&s.props.includes(x.r.propertyId))?`<option value="${x.c.staffId}" selected>${h(nameOf(x.c.staffId)||'その他')}</option>`:'');
+}
+const assignSel=(x,pre)=>`<select id="${pre}-${x.r.id}" data-act="assign" data-id="${x.r.id}" ${x.c.doneAt?'disabled':''}><option value="">未担当</option>${staffOpts(x)}</select>`;
+// 延泊などでチェックアウト日（＝清掃日）を手で変える欄。取り込みの日付と違うときは印と「元に戻す」を出す
+const outEdit=(r,pre)=>`<label>チェックアウト <input type="date" id="${pre}-${r.id}" data-act="out" data-id="${r.id}" value="${r.checkout}" min="${add(r.checkin,1)}"></label>${r.checkout!==r.icalOut?` <span class="pill open">手で変更（元は${md(r.icalOut)}）</span> <button class="btn ghost small" data-act="outreset" data-id="${r.id}">元に戻す</button>`:''}`;
 function ownerClean(){
   let ocard;const all0=cleanings().filter(x=>x.date<=add(TODAY,45));
   const isOpen=x=>!x.c.doneAt||flag(x)||(x.c.troubles||[]).some(t=>!t.resolved);
@@ -347,7 +373,7 @@ function ownerClean(){
   const open=up.filter(x=>x.status==='open').length, wk=up.filter(x=>x.date<=add(TODAY,7)).length;
   return alertsHtml()+`<div class="summary"><span><b>${wk}</b>件 今後7日の清掃</span><span class="${open?'alert':''}"><b>${open}</b>件 未担当</span><span class="${list.some(flag)?'alert':''}"><b>${list.filter(flag).length}</b>件 予約変更あり</span></div>`+
   (grouped(list,ocard=x=>{
-    const opts=S.staff.filter(s=>s.props.includes(x.r.propertyId)).map(s=>`<option value="${s.id}" ${x.c.staffId===s.id?'selected':''}>${h(s.name)}</option>`).join('')+(x.c.staffId&&!S.staff.some(s=>s.id===x.c.staffId&&s.props.includes(x.r.propertyId))?`<option value="${x.c.staffId}" selected>${h(nameOf(x.c.staffId)||'その他')}</option>`:'');
+    const opts=staffOpts(x);
     const tr=(x.c.troubles||[]).filter(t=>!t.resolved).length;
     return `<div class="card">${cardHead(x)}${facts(x)}${tr?`<div class="flag red"><span>トラブル報告 ${tr}件</span></div>`:''}<div class="row">
       <label class="note">担当 <select id="as-${x.r.id}" data-act="assign" data-id="${x.r.id}"><option value="">未担当</option>${opts}</select></label>
@@ -368,9 +394,10 @@ function alertsHtml(){
 }
 function ownerRes(){
   const list=S.reservations.filter(r=>r.checkout>=TODAY).sort((a,b)=>a.checkin<b.checkin?-1:1);
-  return `<div class="row" style="margin-top:16px"><p class="note" style="margin:0">カレンダーには人数が入らないので、ここで入力します。スタッフ画面にも表示されます。</p><button class="btn ghost small" data-act="syncnow">今すぐ予約を取り込む</button></div>`+
+  return `<div class="row" style="margin-top:16px"><p class="note" style="margin:0">カレンダーには人数が入らないので、ここで入力します。スタッフ画面にも表示されます。延泊・短縮で日程が変わらないときは、チェックアウト日を直すと清掃日も移ります。</p><button class="btn ghost small" data-act="syncnow">今すぐ予約を取り込む</button></div>`+
   (list.map(r=>`<div class="card"><div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span>
    <span class="note">${md(r.checkin)} 〜 ${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>
+   <div class="row" style="justify-content:flex-start">${outEdit(r,'o')}</div>
    <div class="row"><label>宿泊人数 <input type="number" min="1" max="30" id="g-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label>
    <label>タオル追加 <input type="number" min="0" max="30" id="t-${r.id}" data-act="towel" data-id="${r.id}" value="${r.towelAdd||''}" style="width:4em" placeholder="0"> 枚</label>
    ${r.source==='manual'?`<button class="btn ghost small" data-act="delres" data-id="${r.id}">削除</button>`:''}</div></div>`).join('')||'<p class="empty">今後の予約はありません。</p>')+
@@ -445,7 +472,7 @@ function staffView(){
 
 /* ---------- dialogs ---------- */
 const dlg=$('#dlg');
-function openDlg(html){$('#dlgBody').innerHTML=html;try{dlg.showModal()}catch(e){dlg.setAttribute('open','')}}
+function openDlg(html){ui.redraw=null;$('#dlgBody').innerHTML=html;try{dlg.showModal()}catch(e){dlg.setAttribute('open','')}}
 function progHtml(c,P){const F=c.final||{};const ms=pl(P).filter(k=>!SH(c)[k]).length,mf=items(fl(P)).filter(k=>!F[k]).length;
   return ms||mf?`<div class="flag amber"><span>完了報告まであと：${ms?`写真 ${ms}か所`:''}${ms&&mf?'・':''}${mf?`最終チェック ${mf}項目`:''}</span></div>`:`<div class="flag" style="background:var(--ok-soft);color:var(--ok)"><span>必須はすべて終わりました。「完了を報告」を押してください</span></div>`}
 function updProg(id){const e=$('#prog');if(!e)return;e.innerHTML=progHtml(C(id),prop(resOf(id).propertyId))}
@@ -454,7 +481,7 @@ function detail(id){
   const canDo=ME.role==='staff'&&c.staffId===ME.id&&!c.doneAt;
   const mine=ME.role==='staff'&&c.staffId===ME.id;const P=prop(x.r.propertyId);const F=c.final||{};
   openDlg(`<div class="dlg-top"><h4>${h(prop(x.r.propertyId).name)}　${md(x.date)}</h4><span>${canDo?`<button class="btn ghost small" data-act="savemid" data-id="${id}">途中保存</button> `:''}<button class="btn ghost small" data-act="close">✕ 閉じる</button></span></div>${facts(x)}
-   <div class="row"><span class="note">担当：${st?h(st.name):'未担当'}${c.doneAt?`　／　完了 ${md(c.doneAt)}`:''}</span>${manBtn()}</div>
+   <div class="row"><span class="note">担当：${ME.role==='owner'&&ui.role==='owner'&&!c.doneAt?assignSel(x,'dts'):st?h(st.name):'未担当'}${c.doneAt?`　／　完了 ${md(c.doneAt)}`:''}</span>${manBtn()}</div>
    <div class="dsec"><h5>トラブル報告 <small><span class="opt">任意</span> 破損・汚損・忘れ物があれば</small></h5>
    ${TRS(c).map(t=>trHtml(t,x,false)+(t.resolved?'<div class="note">↑ オーナー対応済み</div>':'')).join('')||'<div class="note">報告はありません</div>'}
    ${mine?`<button class="btn danger small" style="justify-self:start" data-act="trnew" data-id="${id}">トラブルを報告する</button>`:''}</div>
@@ -471,6 +498,7 @@ function detail(id){
    ${canDo?`<div id="prog" style="width:100%">${progHtml(c,P)}</div>`:''}${canDo?`<button class="btn ghost small" data-act="release" data-id="${id}">担当を外れる</button><button class="btn ghost small" data-act="savemid" data-id="${id}">途中保存</button><button class="btn" data-act="done" data-id="${id}">完了を報告</button>`:''}
    ${ME.role==='owner'&&c.doneAt?`<button class="btn ghost small" data-act="undone" data-id="${id}">完了を取り消す</button>`:''}
    <button class="btn ghost small" data-act="close">閉じる</button></div>`);
+  ui.redraw=()=>detail(id);
 }
 function addResDlg(){
   openDlg(`<h4>予約を手入力</h4>
@@ -522,10 +550,16 @@ function ownerCal(){
 function dayDlg(ds){
   const stays=S.reservations.filter(r=>(r.checkin<=ds&&r.checkout>ds)||r.checkout===ds).sort((a,b)=>a.checkin<b.checkin?-1:1);
   const cl=cleanings().filter(x=>x.date===ds&&vis(x));
+  const ed=ME.role==='owner'&&ui.role==='owner';
   openDlg(`<div class="dlg-top"><h4>${md(ds)}</h4><button class="btn ghost small" data-act="close">✕ 閉じる</button></div>
-  <div class="dsec"><h5>宿泊</h5>${stays.map(r=>`<div class="card"><div class="row"><span class="chip ${r.source}">${SRC[r.source]}</span><span class="note">${md(r.checkin)}〜${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div><div><b>${r.guests??'?'}</b>名 <span class="note">${r.checkout===ds?'この日チェックアウト':r.checkin===ds?'この日チェックイン':'滞在中'}</span></div></div>`).join('')||'<p class="note">宿泊はありません</p>'}</div>
-  <div class="dsec"><h5>清掃</h5>${cl.map(x=>`<div class="card"><div class="row"><span>担当：<b>${x.c.staffId?h(nameOf(x.c.staffId)||'—'):'<span class="missing">未担当</span>'}</b></span><span class="pill ${x.status}">${pillTxt[x.status]}</span></div>${facts(x)}<button class="btn ghost small" style="justify-self:start" data-act="detail" data-id="${x.r.id}">清掃の詳細</button></div>`).join('')||'<p class="note">清掃はありません</p>'}</div>`);
+  <div class="dsec"><h5>宿泊</h5>${stays.map(r=>`<div class="card"><div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span><span class="note">${md(r.checkin)}〜${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>
+   ${ed?`<div class="row" style="justify-content:flex-start"><label>宿泊人数 <input type="number" min="1" max="30" id="dg-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label><span class="note">${r.checkout===ds?'この日チェックアウト':r.checkin===ds?'この日チェックイン':'滞在中'}</span></div>
+   <div class="row" style="justify-content:flex-start">${outEdit(r,'do')}</div>`
+   :`<div><b>${r.guests??'?'}</b>名 <span class="note">${r.checkout===ds?'この日チェックアウト':r.checkin===ds?'この日チェックイン':'滞在中'}</span></div>`}</div>`).join('')||'<p class="note">宿泊はありません</p>'}</div>
+  <div class="dsec"><h5>清掃</h5>${cl.map(x=>`<div class="card"><div class="row"><span>${ed?`<span class="prop">${h(prop(x.r.propertyId).name)}</span>　担当 ${assignSel(x,'das')}`:`担当：<b>${x.c.staffId?h(nameOf(x.c.staffId)||'—'):'<span class="missing">未担当</span>'}</b>`}</span><span class="pill ${x.status}">${pillTxt[x.status]}</span></div>${facts(x)}<button class="btn ghost small" style="justify-self:start" data-act="detail" data-id="${x.r.id}">清掃の詳細</button></div>`).join('')||'<p class="note">清掃はありません</p>'}</div>`);
+  ui.redraw=()=>dayDlg(ds);
 }
+
 function ownerSettings(){
   return `<div class="sect"><h3>物件と予約カレンダー</h3>
   <p class="note">Airbnb・Booking.com の「カレンダーをエクスポート（iCal）」のURLを貼ると、30分ごとに予約を自動で読み込みます。</p>
@@ -579,6 +613,15 @@ function render(){
 }
 $('#staffPick').onchange=e=>{ui.staff=e.target.value;render()};
 const resOf=id=>S.reservations.find(x=>x.id===id);
+// チェックアウト日（＝清掃日）を手で変える。cleanings の data.out に保存するので、予約の取り込みでは戻らない
+async function setOut(id,v,el){
+  const r=resOf(id);if(!r)return;
+  if(!v||v<=r.checkin){toast('チェックアウトはチェックインより後の日にしてください');if(el)el.value=r.checkout;return}
+  if(v===r.checkout)return;
+  const c=C(id);if(v===r.icalOut)delete c.out;else c.out=v;r.checkout=v;
+  render();if(dlg.open&&ui.redraw)ui.redraw();
+  if(await saveCleaning(id))toast(v===r.icalOut?`元の日程（${md(v)}アウト）に戻しました`:`チェックアウトを${md(v)}にしました。清掃日も${md(v)}に移ります${c.staffId&&c.staffId!=='other'?'（担当の人にも伝えてください）':''}`);
+}
 document.addEventListener('click',async e=>{
   const el=e.target.closest('[data-act]');if(!el||el.tagName==='SELECT'||el.tagName==='INPUT'||el.tagName==='TEXTAREA')return;
   const {act,id,v}=el.dataset;
@@ -618,6 +661,7 @@ document.addEventListener('click',async e=>{
     c.doneAt=TODAY;c.snapD=c.osnapD=snap(nextOf(resOf(id)));dlg.close();render();if(await saveCleaning(id))toast('完了を報告しました')}
   else if(act==='undone'){C(id).doneAt=null;dlg.close();render();saveCleaning(id)}
   else if(act==='syncnow')syncNow(true);
+  else if(act==='outreset')setOut(id,resOf(id).icalOut);
   else if(act==='addres')addResDlg();
   else if(act==='saveres'){const ci=$('#nr-in').value;if(!ci)return;
     const r={id:'manual:'+crypto.randomUUID(),propertyId:$('#nr-p').value,source:'manual',checkin:ci,checkout:add(ci,Math.max(1,+$('#nr-n').value||1)),guests:+$('#nr-g').value||null,towelAdd:0};
@@ -637,8 +681,9 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('change',async e=>{
   const el=e.target;const {act,id}=el.dataset;
-  if(act==='assign'){const c=C(id);c.staffId=el.value;c.snapA=c.osnapA=snap(nextOf(resOf(id)));render();if(await saveCleaning(id))toast(el.value?`${staff(el.value).name}さんに割り当てました`:'未担当に戻しました')}
-  else if(act==='guests'){const r=resOf(id);r.guests=+el.value||null;q(sb.from('reservations').update({guests:r.guests}).eq('id',id))}
+  if(act==='assign'){const c=C(id);c.staffId=el.value;c.snapA=c.osnapA=snap(nextOf(resOf(id)));render();if(dlg.open&&ui.redraw)ui.redraw();if(await saveCleaning(id))toast(el.value?`${staff(el.value)?.name||nameOf(el.value)}さんに割り当てました`:'未担当に戻しました')}
+  else if(act==='guests'){const r=resOf(id);r.guests=+el.value||null;if(ui.tab!=='res'||ui.role!=='owner')render();if(dlg.open&&ui.redraw)ui.redraw();if(await q(sb.from('reservations').update({guests:r.guests}).eq('id',id)))toast('人数を保存しました')}
+  else if(act==='out')setOut(id,el.value,el);
   else if(act==='towel'){const r=resOf(id);r.towelAdd=Math.max(0,+el.value||0);q(sb.from('reservations').update({towel_add:r.towelAdd}).eq('id',id))}
   else if(act==='pname'){const P=prop(id);P.name=el.value.trim()||'物件';q(sb.from('properties').update({name:P.name}).eq('id',id))}
   else if(act==='ical'){const P=prop(id),src=el.dataset.src;P[src]=el.value.trim();
