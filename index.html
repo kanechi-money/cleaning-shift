@@ -111,6 +111,12 @@ details.hist .card{opacity:.6}
 .cd.occ.booking,.sw.booking{background:color-mix(in srgb,var(--bkg) 24%,var(--surface))}
 .cd.occ.manual,.sw.manual{background:color-mix(in srgb,var(--muted) 24%,var(--surface))}
 .cd.today{outline:2px solid var(--accent);outline-offset:-1px}
+.cd.sd{outline:3px solid var(--danger);outline-offset:-2px}
+.cd .sdl{font-size:.6rem;font-weight:700;color:#fff;background:var(--danger);border-radius:4px;padding:0 3px;line-height:1.4}
+.sdl{font-size:.75rem;font-weight:700;color:#fff;background:var(--danger);border-radius:4px;padding:1px 6px}
+.ci-card{border:2px solid var(--accent);background:var(--accent-soft)}
+.ci-card .big{font-family:var(--font-num);font-size:1.6rem;font-weight:700}
+.co-line{display:flex;gap:10px;align-items:center;font-size:.9rem;color:var(--muted);padding:4px 2px}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;box-sizing:border-box;position:absolute;bottom:4px}
 .legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;font-size:.78rem;color:var(--muted)}
 .legend span{display:inline-flex;align-items:center;gap:4px}
@@ -602,20 +608,26 @@ function ownerCal(){
   for(let d=1;d<=days;d++){const ds=ymd(new Date(y,m,d));
     const stay=S.reservations.find(r=>r.checkin<=ds&&r.checkout>ds);
     const cs=cl.filter(x=>x.date===ds&&vis(x));
-    cells+=`<button class="cd ${stay?'occ '+stay.source:''} ${ds===TODAY?'today':''}" data-act="cday" data-v="${ds}"><span class="dn">${d}</span>${stay&&stay.checkin===ds?`<span class="g">${stay.guests??'?'}名</span>`:''}${cs.map((x,i)=>`<i class="dot" style="right:${4+i*12}px;${x.c.staffId?`background:${scol(x.c.staffId)}`:'border:2px solid var(--danger)'}"></i>`).join('')}</button>`}
+    const sd=S.reservations.some(o=>o.checkout===ds&&S.reservations.some(i=>i!==o&&i.propertyId===o.propertyId&&i.checkin===ds));
+    cells+=`<button class="cd ${stay?'occ '+stay.source:''} ${ds===TODAY?'today':''} ${sd?'sd':''}" data-act="cday" data-v="${ds}"><span class="dn">${d}</span>${sd?'<span class="sdl">当日IN</span>':''}${stay&&stay.checkin===ds?`<span class="g">${stay.guests??'?'}名</span>`:''}${cs.map((x,i)=>`<i class="dot" style="right:${4+i*12}px;${x.c.staffId?`background:${scol(x.c.staffId)}`:'border:2px solid var(--danger)'}"></i>`).join('')}</button>`}
   return monNav(b,'のカレンダー').replace(/data-act="mon"/g,'data-act="cmon"')+`<div class="cal">${[...'日月火水木金土'].map(w=>`<div class="cw">${w}</div>`).join('')}${cells}</div>
-  <div class="legend"><span><i class="sw airbnb"></i>Airbnb宿泊</span><span><i class="sw booking"></i>Booking宿泊</span><span><i class="sw manual"></i>手入力</span><span><i class="dot" style="border:2px solid var(--danger)"></i>清掃・未担当</span>${S.staff.filter(s=>ui.role!=='staff'||s.id===ui.staff).map(s=>`<span><i class="dot" style="background:${scol(s.id)}"></i>${h(s.name)}</span>`).join('')}</div>
+  <div class="legend"><span><i class="sw airbnb"></i>Airbnb宿泊</span><span><i class="sw booking"></i>Booking宿泊</span><span><i class="sw manual"></i>手入力</span><span><span class="sdl">当日IN</span>出る日に次の人が入る</span><span><i class="dot" style="border:2px solid var(--danger)"></i>清掃・未担当</span>${S.staff.filter(s=>ui.role!=='staff'||s.id===ui.staff).map(s=>`<span><i class="dot" style="background:${scol(s.id)}"></i>${h(s.name)}</span>`).join('')}</div>
   <p class="note">日付をタップすると、宿泊人数と清掃の担当が見られます。</p>`;
 }
 function dayDlg(ds){
-  const stays=S.reservations.filter(r=>(r.checkin<=ds&&r.checkout>ds)||r.checkout===ds).sort((a,b)=>a.checkin<b.checkin?-1:1);
+  const all=S.reservations.filter(r=>(r.checkin<=ds&&r.checkout>ds)||r.checkout===ds).sort((a,b)=>a.checkin<b.checkin?-1:1);
+  const ins=all.filter(r=>r.checkin===ds),mids=all.filter(r=>r.checkin<ds&&r.checkout>ds),outs=all.filter(r=>r.checkout===ds);
   const cl=cleanings().filter(x=>x.date===ds&&vis(x));
   const ed=ME.role==='owner'&&ui.role==='owner';
+  const head=r=>`<div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span><span class="note">${md(r.checkin)}〜${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>`;
+  const edit=r=>`<div class="row" style="justify-content:flex-start"><label>宿泊人数 <input type="number" min="1" max="30" id="dg-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label></div><div class="row" style="justify-content:flex-start">${outEdit(r,'do')}</div>`;
+  const sameDay=r=>outs.some(o=>o.propertyId===r.propertyId);
+  const inCard=r=>`<div class="card ci-card"><div class="row"><b style="color:var(--accent)">チェックイン</b>${sameDay(r)?'<span class="sdl">当日IN</span>':''}</div>${head(r)}
+   <div><span class="big">${r.guests??'?'}</span> 名${r.guests?'':' <span class="missing">人数未入力</span>'}</div>${ed?edit(r):''}</div>`;
+  const midCard=r=>`<div class="card"><div class="row"><span class="note">滞在中</span></div>${head(r)}${ed?edit(r):`<div><b>${r.guests??'?'}</b>名</div>`}</div>`;
+  const outLine=r=>`<div class="co-line"><span>チェックアウト</span><b style="color:var(--ink)">${r.guests??'?'}名</b></div>`;
   openDlg(`<div class="dlg-top"><h4>${md(ds)}</h4><button class="btn ghost small" data-act="close">✕ 閉じる</button></div>
-  <div class="dsec"><h5>宿泊</h5>${stays.map(r=>`<div class="card"><div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span><span class="note">${md(r.checkin)}〜${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>
-   ${ed?`<div class="row" style="justify-content:flex-start"><label>宿泊人数 <input type="number" min="1" max="30" id="dg-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label><span class="note">${r.checkout===ds?'この日チェックアウト':r.checkin===ds?'この日チェックイン':'滞在中'}</span></div>
-   <div class="row" style="justify-content:flex-start">${outEdit(r,'do')}</div>`
-   :`<div><b>${r.guests??'?'}</b>名 <span class="note">${r.checkout===ds?'この日チェックアウト':r.checkin===ds?'この日チェックイン':'滞在中'}</span></div>`}</div>`).join('')||'<p class="note">宿泊はありません</p>'}</div>
+  <div class="dsec"><h5>宿泊</h5>${ins.map(inCard).join('')}${mids.map(midCard).join('')}${outs.map(outLine).join('')}${all.length?'':'<p class="note">宿泊はありません</p>'}</div>
   <div class="dsec"><h5>清掃</h5>${cl.map(x=>`<div class="card"><div class="row"><span>${ed?`<span class="prop">${h(prop(x.r.propertyId).name)}</span>　担当 ${assignSel(x,'das')}`:`担当：<b>${x.c.staffId?h(nameOf(x.c.staffId)||'—'):'<span class="missing">未担当</span>'}</b>`}</span><span class="pill ${x.status}">${pillTxt[x.status]}</span></div>${facts(x)}<button class="btn ghost small" style="justify-self:start" data-act="detail" data-id="${x.r.id}">清掃の詳細</button></div>`).join('')||'<p class="note">清掃はありません</p>'}</div>`);
   ui.redraw=()=>dayDlg(ds);
 }
