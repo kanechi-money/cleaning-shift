@@ -71,6 +71,8 @@ input[type=number],input[type=text],input[type=email],input[type=password],input
 .cxl .amt,.cxl .dates{text-decoration:line-through;color:var(--muted)}
 .inp{display:flex;align-items:center;gap:6px}
 .inp input{width:8.5em;text-align:right;font-family:var(--font-num)}
+.bkcalc{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-top:6px}
+.bkcalc input{width:11em}
 .empty{padding:14px;color:var(--muted);margin:0}
 details summary{cursor:pointer;color:var(--muted);font-size:.85rem;padding:6px 2px}
 .foot{margin-top:28px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
@@ -271,7 +273,11 @@ function calc(m,items=buildItems()){
 const TAG={auto:['auto','自動'],wait:['est','見込み・メール待ち'],est:['est','見込み'],manual:['man','手入力'],changed:['est','日程変更・見込み'],guests:['est','人数変更・金額未確認'],invoice:['auto','請求書で確定'],quote:['est','見込み']};
 function incomeLine(i){
   const n=diff(i.checkin,i.checkout),t=TAG[i.kind];
-  const edit=`<label class="inp note">実際の金額<input type="number" min="0" step="1" inputmode="numeric" id="bk-${h(i.id)}" data-bk="${h(i.id)}" value="${i.kind==='manual'?i.amount:''}" placeholder="${i.amount}"></label>`;
+  const edit=`<label class="inp note">実際の金額<input type="text" inputmode="text" id="bk-${h(i.id)}" data-bk="${h(i.id)}" value="${i.kind==='manual'?i.amount:''}" placeholder="${i.amount}"></label>`;
+  const bkcalc=i.src==='booking'&&i.kind!=='invoice'&&i.id?`<div class="bkcalc">
+     <label class="inp note">ゲストの支払い額<input type="text" inputmode="text" data-bkcalc="${h(i.id)}" data-rate="${i.rate||bkNetRate()}" value="${i.quote||''}" placeholder="例 16300+15000"></label>
+     <span class="note" data-bkcalc-out="${h(i.id)}">延泊したときは「+延泊分の料金」を足すと、手数料を引いた受取額を計算します。</span>
+     <button class="btn ghost small" data-bkuse="${h(i.id)}" hidden>この金額にする</button></div>`:'';
   const o=i.orig||null;
   const why=i.kind==='invoice'?(i.amount?`${md(i.checkin).replace(/\(.\)/,'')}の月の請求書：客室売上${yen(i.inv.room)} − 手数料${yen(i.inv.commission)} − 決済手数料${yen(i.inv.fee||0)}。予約ごとの金額は請求書にないため、この月のBooking.comの請求額を、予約ごとの見込み金額の割合で分けています。`:'この月の請求書の合計に含まれています。')
     :i.src==='booking'&&i.quote?`予約番号 ${h(i.res||'')}。問い合わせ・予約リクエストのメールの合計料金${yen(i.quote)}から、Booking.comの手数料（${Math.round((1-i.rate)*1000)/10}%）を引いた見込みです。翌月はじめの請求書が届くと実際の金額に変わります。`
@@ -287,7 +293,7 @@ function incomeLine(i){
    <div class="amt">${yen(i.amount||0)}</div>
    ${i.unverified?`<div class="sub">予約確定のメールはありますが、到着リマインダー・レビュー依頼・口コミ・予約カレンダーのどれにも記録がないため、売上に入れていません（キャンセルのメールが届かなかった予約の可能性があります）。確認コード ${h(i.code)}${i.guest?`・${h(i.guest)}さん`:''}<button class="btn ghost small" data-verify="${h(i.code)}" data-v="1">泊まったので売上に入れる</button></div>`
     :!i.cancelled&&i.forced&&i.src==='airbnb'?`<div class="sub">手動で「泊まった」にしています。<button class="btn ghost small" data-verify="${h(i.code)}" data-v="">元に戻す</button></div>`
-    :!i.cancelled&&why&&i.id?`<div class="sub">${why}${i.kind==='invoice'?'':edit}</div>`:''}
+    :!i.cancelled&&why&&i.id?`<div class="sub">${why}${i.kind==='invoice'?'':edit+bkcalc}</div>`:''}
   </div>`;
 }
 function utilLine(k,label){
@@ -406,11 +412,26 @@ async function saveUtil(k,el){
   const {error}=await sb.from('finance_months').upsert(row);
   toast(error?'保存できませんでした。通信を確認してください':'保存しました');
 }
+function calcExpr(v){
+  const t=String(v||'').replace(/[０-９]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xFEE0)).replace(/[，,円¥￥\s]/g,'')
+    .replace(/[＋]/g,'+').replace(/[－ー−]/g,'-').replace(/[×xX＊]/g,'*').replace(/[÷／]/g,'/').replace(/[（]/g,'(').replace(/[）]/g,')');
+  if(!t||!/^[\d+\-*/().]+$/.test(t))return null;
+  try{const n=Function('"use strict";return ('+t+')')();return Number.isFinite(n)?n:null}catch(e){return null}
+}
+function bkCalcShow(el){
+  const id=el.dataset.bkcalc,out=document.querySelector(`[data-bkcalc-out="${CSS.escape(id)}"]`),btn=document.querySelector(`[data-bkuse="${CSS.escape(id)}"]`);
+  const n=calcExpr(el.value),rate=+el.dataset.rate||0.85;
+  if(n==null||n<=0){btn.hidden=true;out.textContent=el.value?'計算できません。数字と + − × ÷ で入れてください。':'延泊したときは「+延泊分の料金」を足すと、手数料を引いた受取額を計算します。';return}
+  const net=Math.round(n*rate);
+  out.textContent=`${yen(Math.round(n))} − 手数料など${Math.round((1-rate)*1000)/10}% ＝ 受取額 ${yen(net)}`;
+  btn.hidden=false;btn.dataset.amount=net;
+}
 async function saveBooking(id,el){
   if(el.value===''){
     D.amounts=D.amounts.filter(a=>a.code!==id);render();
     const {error}=await sb.from('booking_amounts').delete().eq('code',id);toast(error?'保存できませんでした':'見込みに戻しました');return}
-  const row={code:id,source:'booking_manual',payout:Math.max(0,Math.round(+el.value)),updated_at:new Date().toISOString()};
+  const n=calcExpr(el.value);if(n==null){toast('金額を計算できません。数字と + − × ÷ で入れてください');return}
+  const row={code:id,source:'booking_manual',payout:Math.max(0,Math.round(n)),updated_at:new Date().toISOString()};
   D.amounts=[...D.amounts.filter(a=>a.code!==id),row];render();
   const {error}=await sb.from('booking_amounts').upsert(row);toast(error?'保存できませんでした':'保存しました');
 }
@@ -437,7 +458,10 @@ document.addEventListener('change',e=>{
   else if(el.dataset.pay){const id=el.dataset.pay;const s=new Set(D.paid||[]);el.checked?s.add(id):s.delete(id);saveSetting({paid_staff:[...s]})}
   else if(el.id==='s-init')saveSetting({initial_cost:el.value===''?null:Math.max(0,Math.round(+el.value))});
 });
+document.addEventListener('input',e=>{if(e.target.dataset?.bkcalc)bkCalcShow(e.target)});
 document.addEventListener('click',e=>{
+  const use=e.target.closest?.('[data-bkuse]');
+  if(use){saveBooking(use.dataset.bkuse,{value:use.dataset.amount});return}
   const b=e.target.closest('button');if(!b)return;
   const id=b.id,step=id==='next'?1:-1;
   if(id==='prev'||id==='next'){
