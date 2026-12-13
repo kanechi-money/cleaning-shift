@@ -223,8 +223,29 @@ async function loadAll(){
     if(Object.keys(fix).length)carryR.push([r.id,fix]);
   });
   if(ME?.role==='owner'){
-    carryR.forEach(([id,f])=>sb.from('reservations').update(f).eq('id',id).then(({error})=>error&&console.error(error)));
-    carryC.forEach(id=>sb.from('cleanings').upsert(cleaningRow(id)).then(({error})=>error&&console.error(error)));
+    carryR.splice(0).forEach(([id,f])=>sb.from('reservations').update(f).eq('id',id).then(({error})=>error&&console.error(error)));
+    carryC.splice(0).forEach(id=>sb.from('cleanings').upsert(cleaningRow(id)).then(({error})=>error&&console.error(error)));
+  }
+  // Booking.com のカレンダーには、エアビの予約で埋まった日も「予約」と同じ形で入ってくる（エアビ予約の写し）。
+  // 同じ部屋に2組は泊まれないので、エアビの予約と日程が重なる Booking の行は写しとみなして隠す。
+  // 写しの方に入れてしまった人数・担当は、エアビの予約へ引き継ぐ（2026-12-13）
+  const air=S.reservations.filter(r=>r.source==='airbnb');
+  const twinAir=r=>air.find(a=>a.propertyId===r.propertyId&&a.checkin<r.checkout&&r.checkin<a.checkout);
+  S.reservations=S.reservations.filter(r=>{
+    if(r.source!=='booking')return true;const a=twinAir(r);if(!a)return true;
+    if(a.checkin===r.checkin&&a.checkout===r.checkout){
+      const fix={};
+      if(a.guests==null&&r.guests!=null)a.guests=fix.guests=r.guests;
+      if(!a.towelAdd&&r.towelAdd)a.towelAdd=fix.towel_add=r.towelAdd;
+      if(Object.keys(fix).length)carryR.push([a.id,fix]);
+      const bc=S.cleanings[r.id];
+      if(bc&&!S.cleanings[a.id]&&bc.staffId!=='other'){S.cleanings[a.id]={...bc};carryC.push(a.id)}
+    }
+    return false;
+  });
+  if(ME?.role==='owner'){
+    carryR.splice(0).forEach(([id,f])=>sb.from('reservations').update(f).eq('id',id).then(({error})=>error&&console.error(error)));
+    carryC.splice(0).forEach(id=>sb.from('cleanings').upsert(cleaningRow(id)).then(({error})=>error&&console.error(error)));
   }
   // 延泊などで、オーナーが手で変えたチェックアウト日（清掃日）。予約の取り込みでは上書きされない
   S.reservations.forEach(r=>{r.icalOut=r.checkout;const o=S.cleanings[r.id]?.out;if(o&&o>r.checkin)r.checkout=o});
