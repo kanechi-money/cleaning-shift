@@ -194,9 +194,11 @@ async function loadAll(){
     sb.from('extras').select('*'),
     sb.from('confirms').select('*'),
     sb.rpc('taken_cleanings'),
-    sb.from('reservations').select('*').eq('cancelled',true).eq('source','booking').gte('checkout',add(TODAY,-60))]);
-  const bad=r.slice(0,10).find(x=>x.error);if(r[10].error)console.warn(r[10].error);if(bad){console.error(bad.error);toast('データを読み込めませんでした。通信を確認してください');return false}
-  const [st,pr,sec,pf,rs,cl,lw,ex,cf,tk,old]=r.map(x=>x.data);
+    sb.from('reservations').select('*').eq('cancelled',true).eq('source','booking').gte('checkout',add(TODAY,-60)),
+    sb.from('booking_mails').select('*').gte('checkin',add(TODAY,-30)),
+    sb.from('stay_events').select('checkin,checkout').eq('kind','bk_quote').gte('checkin',add(TODAY,-30))]);
+  const bad=r.slice(0,10).find(x=>x.error);r.slice(10).forEach(x=>x.error&&console.warn(x.error));if(bad){console.error(bad.error);toast('データを読み込めませんでした。通信を確認してください');return false}
+  const [st,pr,sec,pf,rs,cl,lw,ex,cf,tk,old,bm,bq]=r.map(x=>x.data);
   const {data:{user}}=await sb.auth.getUser();
   NAMES=Object.fromEntries((pf||[]).map(p=>[p.id,p.name]));
   ME=(pf||[]).find(p=>p.id===user?.id)||null;
@@ -207,7 +209,7 @@ async function loadAll(){
   (lw||[]).forEach(l=>{const P=S.properties.find(p=>p.id===l.property_id);if(P)P.low[l.item]={by:l.by,at:l.at}});
   S.staff=(pf||[]).filter(p=>p.role==='staff'&&p.active).map(p=>({id:p.id,name:p.name,props:p.props||[]}));
   S.pending=(pf||[]).filter(p=>p.role==='staff'&&!p.active&&!p.removed).map(p=>({id:p.id,name:p.name}));
-  S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:r.source,checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0}));
+  S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:/^manual:bk/.test(r.id)?'booking':r.source,fromMail:/^manual:bk/.test(r.id),checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0}));
   S.cleanings={};(cl||[]).forEach(c=>{S.cleanings[c.reservation_id]={...(c.data||{}),staffId:c.staff_id||'',doneAt:c.done_at||null}});
   (tk||[]).forEach(t=>{const id=typeof t==='string'?t:t.taken_cleanings;if(id&&!S.cleanings[id])S.cleanings[id]={staffId:'other',doneAt:null}});
   // Booking.com は取り込みのたびに予約の番号（UID）が変わることがあり、そのたびに別の予約として作り直される。
@@ -226,6 +228,7 @@ async function loadAll(){
     carryR.splice(0).forEach(([id,f])=>sb.from('reservations').update(f).eq('id',id).then(({error})=>error&&console.error(error)));
     carryC.splice(0).forEach(id=>sb.from('cleanings').upsert(cleaningRow(id)).then(({error})=>error&&console.error(error)));
   }
+  if(ME?.role==='owner')await reviveBooking(old||[],bm||[],bq||[]);
   // Booking.com のカレンダーには、エアビの予約で埋まった日も「予約」と同じ形で入ってくる（エアビ予約の写し）。
   // 同じ部屋に2組は泊まれないので、エアビの予約と日程が重なる Booking の行は写しとみなして隠す。
   // 写しの方に入れてしまった人数・担当は、エアビの予約へ引き継ぐ（2026-12-13）
@@ -252,6 +255,42 @@ async function loadAll(){
   S.extras=(ex||[]).map(e=>({id:e.id,date:e.date,staffId:e.staff_id,amount:e.amount,note:e.note||''}));
   S.confirms={};(cf||[]).forEach(c=>{S.confirms[c.month+':'+c.staff_id]={at:c.at,total:c.total}});
   return true;
+}
+// Booking.com のカレンダー（iCal）は、泊まっている途中や前日に予約が細切れになったり消えたりする（2026-12-13 実データで確認：
+// 12/12〜15の予約が 12/12-14・12/13-14・12/14-15 と変わって全部消えた）。消えると取り込みでキャンセル扱いになり、清掃も消える。
+// そこで、Gmailから届く Booking の予約メール（booking_mails。キャンセルされていない物）を正として、
+// カレンダーから消えた予約を「manual:bk予約番号」の行で立て直す（手入力の行なので取り込みで消えない。画面では Booking と表示）。
+// チェックアウト日は、消えた細切れの行をつなげて決める（なければ問い合わせメールの日付、それもなければ1泊。あとで手で直せる）
+async function reviveBooking(old,mails,quotes){
+  const air=S.reservations.filter(r=>r.source==='airbnb');
+  const onAir=o=>air.some(a=>a.propertyId===o.property_id&&a.checkin<o.checkout&&o.checkin<a.checkout);
+  const starts=new Set(mails.map(m=>m.checkin));
+  for(const m of mails){
+    const id='manual:bk'+m.res_id,have=S.reservations.find(r=>r.id===id);
+    if(m.status==='cancelled'){
+      if(have){S.reservations=S.reservations.filter(r=>r!==have);await sb.from('reservations').update({cancelled:true}).eq('id',id)}
+      continue;
+    }
+    if(have||m.checkin<add(TODAY,-14))continue;
+    if(S.reservations.some(r=>r.source==='booking'&&!r.fromMail&&r.checkin<=m.checkin&&m.checkin<r.checkout))continue; // カレンダーにまだある
+    const frs=old.filter(o=>!onAir(o));
+    const first=frs.filter(o=>o.checkin===m.checkin);
+    let out=first.reduce((a,o)=>o.checkout>a?o.checkout:a,'');const used=[...first];
+    for(let moved=true;out&&moved;){moved=false;
+      for(const o of frs)if(!used.includes(o)&&o.checkin<=out&&o.checkout>out&&!(o.checkin>m.checkin&&starts.has(o.checkin))){out=o.checkout;used.push(o);moved=true}}
+    const qt=quotes.find(x=>x.checkin===m.checkin);
+    if(!out)out=qt?.checkout||'';
+    if(!out)continue; // 日程の手がかりがない予約は立て直さない（カレンダーに一度も出ていない）
+    const prop0=used[0]?.property_id||(S.properties.length===1?S.properties[0].id:null);if(!prop0)continue;
+    if(S.reservations.some(r=>r.propertyId===prop0&&r.checkin<out&&m.checkin<r.checkout))continue; // ほかの予約と重なるなら触らない
+    used.sort((a,b)=>(a.updated_at||'')<(b.updated_at||'')?1:-1);
+    const g=used.find(o=>o.guests!=null)?.guests??null,t=used.find(o=>o.towel_add)?.towel_add||0;
+    const {error}=await sb.from('reservations').upsert({id,property_id:prop0,source:'manual',checkin:m.checkin,checkout:out,guests:g,towel_add:t,cancelled:false});
+    if(error){console.error(error);continue}
+    S.reservations.push({id,propertyId:prop0,source:'booking',fromMail:true,checkin:m.checkin,checkout:out,guests:g,towelAdd:t});
+    const oc=used.map(o=>S.cleanings[o.id]).find(c=>c&&c.staffId&&c.staffId!=='other')||used.map(o=>S.cleanings[o.id]).find(Boolean);
+    if(oc&&!S.cleanings[id]){S.cleanings[id]={...oc};await sb.from('cleanings').upsert(cleaningRow(id))}
+  }
 }
 async function q(p,msg){
   const {error}=await p;
