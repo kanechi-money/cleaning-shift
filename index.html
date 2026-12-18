@@ -214,7 +214,9 @@ async function loadAll(){
   (lw||[]).forEach(l=>{const P=S.properties.find(p=>p.id===l.property_id);if(P)P.low[l.item]={by:l.by,at:l.at}});
   S.staff=(pf||[]).filter(p=>p.role==='staff'&&p.active).map(p=>({id:p.id,name:p.name,props:p.props||[]}));
   S.pending=(pf||[]).filter(p=>p.role==='staff'&&!p.active&&!p.removed).map(p=>({id:p.id,name:p.name}));
-  S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:/^manual:bk/.test(r.id)?'booking':r.source,fromMail:/^manual:bk/.test(r.id),checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0}));
+  S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:/^manual:bk/.test(r.id)?'booking':r.source,fromMail:/^manual:bk/.test(r.id),checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0,cosleep:r.cosleep||0}));
+  // 添い寝の列（reservations.cosleep）がデータベースにできるまでは、添い寝の欄を出さない
+  S.hasCz=(rs||[]).some(r=>'cosleep' in r);
   S.cleanings={};(cl||[]).forEach(c=>{S.cleanings[c.reservation_id]={...(c.data||{}),staffId:c.staff_id||'',doneAt:c.done_at||null}});
   (tk||[]).forEach(t=>{const id=typeof t==='string'?t:t.taken_cleanings;if(id&&!S.cleanings[id])S.cleanings[id]={staffId:'other',doneAt:null}});
   // Booking.com は取り込みのたびに予約の番号（UID）が変わることがあり、そのたびに別の予約として作り直される。
@@ -226,6 +228,7 @@ async function loadAll(){
     if(!L.length)return;const fix={};
     if(r.guests==null){const o=L.find(o=>o.guests!=null);if(o)r.guests=fix.guests=o.guests}
     if(!r.towelAdd){const o=L.find(o=>o.towel_add);if(o)r.towelAdd=fix.towel_add=o.towel_add}
+    if(!r.cosleep){const o=L.find(o=>o.cosleep);if(o)r.cosleep=fix.cosleep=o.cosleep}
     if(!S.cleanings[r.id]){const o=L.find(o=>S.cleanings[o.id]&&S.cleanings[o.id].staffId!=='other');if(o){S.cleanings[r.id]={...S.cleanings[o.id]};carryC.push(r.id)}}
     if(Object.keys(fix).length)carryR.push([r.id,fix]);
   });
@@ -245,6 +248,7 @@ async function loadAll(){
       const fix={};
       if(a.guests==null&&r.guests!=null)a.guests=fix.guests=r.guests;
       if(!a.towelAdd&&r.towelAdd)a.towelAdd=fix.towel_add=r.towelAdd;
+      if(!a.cosleep&&r.cosleep)a.cosleep=fix.cosleep=r.cosleep;
       if(Object.keys(fix).length)carryR.push([a.id,fix]);
       const bc=S.cleanings[r.id];
       if(bc&&!S.cleanings[a.id]&&bc.staffId!=='other'){S.cleanings[a.id]={...bc};carryC.push(a.id)}
@@ -289,10 +293,10 @@ async function reviveBooking(old,mails,quotes){
     const prop0=used[0]?.property_id||(S.properties.length===1?S.properties[0].id:null);if(!prop0)continue;
     if(S.reservations.some(r=>r.propertyId===prop0&&r.checkin<out&&m.checkin<r.checkout))continue; // ほかの予約と重なるなら触らない
     used.sort((a,b)=>(a.updated_at||'')<(b.updated_at||'')?1:-1);
-    const g=used.find(o=>o.guests!=null)?.guests??null,t=used.find(o=>o.towel_add)?.towel_add||0;
-    const {error}=await sb.from('reservations').upsert({id,property_id:prop0,source:'manual',checkin:m.checkin,checkout:out,guests:g,towel_add:t,cancelled:false});
+    const g=used.find(o=>o.guests!=null)?.guests??null,t=used.find(o=>o.towel_add)?.towel_add||0,cz=used.find(o=>o.cosleep)?.cosleep||0;
+    const {error}=await sb.from('reservations').upsert({id,property_id:prop0,source:'manual',checkin:m.checkin,checkout:out,guests:g,towel_add:t,...(cz?{cosleep:cz}:{}),cancelled:false});
     if(error){console.error(error);continue}
-    S.reservations.push({id,propertyId:prop0,source:'booking',fromMail:true,checkin:m.checkin,checkout:out,guests:g,towelAdd:t});
+    S.reservations.push({id,propertyId:prop0,source:'booking',fromMail:true,checkin:m.checkin,checkout:out,guests:g,towelAdd:t,cosleep:cz});
     const oc=used.map(o=>S.cleanings[o.id]).find(c=>c&&c.staffId&&c.staffId!=='other')||used.map(o=>S.cleanings[o.id]).find(Boolean);
     if(oc&&!S.cleanings[id]){S.cleanings[id]={...oc};await sb.from('cleanings').upsert(cleaningRow(id))}
   }
@@ -376,10 +380,13 @@ const prop=id=>S.properties.find(p=>p.id===id)||{name:'(削除済み)'};
 const staff=id=>S.staff.find(s=>s.id===id);
 const C=id=>S.cleanings[id]||(S.cleanings[id]={staffId:'',checks:{},photos:[],doneAt:null});
 const nextOf=r=>S.reservations.filter(x=>x.propertyId===r.propertyId&&x.id!==r.id&&x.checkin>=r.checkout).sort((a,b)=>a.checkin<b.checkin?-1:1)[0];
-const snap=n=>n?{id:n.id,checkin:n.checkin,guests:n.guests??null,nights:diff(n.checkin,n.checkout)}:null;
-const desc=s=>s?`${md(s.checkin)}IN ${s.guests??'?'}名・${s.nights}泊`:'予約なし';
+// 人数は添い寝も含めた全員。添い寝（寝具のいらない子ども）は、そのうち何人か（2026-12-14 社長）
+const zz=r=>r&&r.cosleep?`（うち添い寝${r.cosleep}）`:'';
+const gtx=r=>`${r.guests??'?'}名${zz(r)}`;
+const snap=n=>n?{id:n.id,checkin:n.checkin,guests:n.guests??null,cosleep:n.cosleep||0,nights:diff(n.checkin,n.checkout)}:null;
+const desc=s=>s?`${md(s.checkin)}IN ${gtx(s)}・${s.nights}泊`:'予約なし';
 const sk=(c,k)=>ME&&ME.role==='owner'&&(('o'+k) in c)?c['o'+k]:c[k];
-const sameSnap=(a,b)=>(!a&&!b)||(!!a&&!!b&&a.id===b.id&&a.checkin===b.checkin&&(a.guests??null)===(b.guests??null)&&a.nights===b.nights);
+const sameSnap=(a,b)=>(!a&&!b)||(!!a&&!!b&&a.id===b.id&&a.checkin===b.checkin&&(a.guests??null)===(b.guests??null)&&(a.cosleep||0)===(b.cosleep||0)&&a.nights===b.nights);
 function flag(x){
   const c=x.c,cur=snap(x.next);
   if(c.doneAt){const s=sk(c,'snapD');if(s===undefined||!cur||cur.checkin<TODAY)return null;
@@ -404,15 +411,18 @@ function supplies(r){
   const g=r.guests,n=diff(r.checkin,r.checkout);if(!g)return null;
   return {towel:g*Math.min(n,2)+(r.towelAdd||0),
     water:Math.min(10,g===1?Math.max(2,n):g*n),
-    snack:g<=2?(n>=2?4:2):g};
+    snack:g<=2?(n>=2?4:2):g,
+    bed:Math.max(0,g-(r.cosleep||0))};
 }
+// 添い寝の人数を選ぶ欄（なし・1〜4）
+const czSel=(r,pre)=>!S.hasCz?'':`<label>添い寝 <select id="${pre}-${r.id}" data-act="cosleep" data-id="${r.id}">${[0,1,2,3,4].map(v=>`<option value="${v}" ${(r.cosleep||0)===v?'selected':''}>${v?v+'名':'なし'}</option>`).join('')}</select></label>`;
 function facts(x){
   const r=x.r,n=x.next;
-  const prep=n?`<div class="prep"><span class="lbl">次の準備</span><b>${n.guests??'?'}</b>名分・<b>${diff(n.checkin,n.checkout)}</b>泊　${n.checkin===x.date?'<span class="same">当日IN</span>':`${md(n.checkin)} IN`}${n.guests?'':' <span class="missing">人数未入力</span>'}</div>`:'<div class="prep note">次の予約はまだありません</div>';
+  const prep=n?`<div class="prep"><span class="lbl">次の準備</span><b>${n.guests??'?'}</b>名分${zz(n)}・<b>${diff(n.checkin,n.checkout)}</b>泊　${n.checkin===x.date?'<span class="same">当日IN</span>':`${md(n.checkin)} IN`}${n.guests?'':' <span class="missing">人数未入力</span>'}</div>`:'<div class="prep note">次の予約はまだありません</div>';
   const sp=n&&supplies(n);
-  const supp=sp?`<div class="supp">タオル <b>${sp.towel}</b>枚${n.towelAdd?`<span class="add">（追加${n.towelAdd}含む）</span>`:''}・水 <b>${sp.water}</b>本・お菓子 <b>${sp.snack}</b>個</div>`:'';
+  const supp=sp?`<div class="supp">${sp.bed!==(n.guests||0)?`寝具 <b>${sp.bed}</b>名分・`:''}タオル <b>${sp.towel}</b>枚${n.towelAdd?`<span class="add">（追加${n.towelAdd}含む）</span>`:''}・水 <b>${sp.water}</b>本・お菓子 <b>${sp.snack}</b>個</div>`:'';
   const f=flag(x);const canAck=ME.role==='owner'||x.c.staffId===ME.id;
-  return prep+supp+(ui.role!=='owner'?'':`<div class="note">退室するお客さま：${r.guests??'?'}名・${diff(r.checkin,r.checkout)}泊（${md(r.checkin)}〜）</div>`)+
+  return prep+supp+(ui.role!=='owner'?'':`<div class="note">退室するお客さま：${gtx(r)}・${diff(r.checkin,r.checkout)}泊（${md(r.checkin)}〜）</div>`)+
     (f?`<div class="flag ${f.lv}"><span>${f.msg}</span>${canAck?`<button data-act="ack" data-id="${r.id}">${f.ack}</button>`:''}</div>`:'');
 }
 function cardHead(x){return `<div class="row"><span><span class="prop">${h(prop(x.r.propertyId).name)}</span> <span class="chip ${x.r.source}">${SRC[x.r.source]}</span></span><span class="pill ${x.status}">${pillTxt[x.status]}</span></div>`}
@@ -459,11 +469,11 @@ function alertsHtml(){
 }
 function ownerRes(){
   const list=S.reservations.filter(r=>r.checkout>=TODAY).sort((a,b)=>a.checkin<b.checkin?-1:1);
-  return `<div class="row" style="margin-top:16px"><p class="note" style="margin:0">カレンダーには人数が入らないので、ここで入力します。スタッフ画面にも表示されます。延泊・短縮で日程が変わらないときは、チェックアウト日を直すと清掃日も移ります。</p><button class="btn ghost small" data-act="syncnow">今すぐ予約を取り込む</button></div>`+
+  return `<div class="row" style="margin-top:16px"><p class="note" style="margin:0">カレンダーには人数が入らないので、ここで入力します。スタッフ画面にも表示されます。${S.hasCz?'宿泊人数は添い寝の子どもも入れた全員の数で、そのうち寝具のいらない人数を「添い寝」で選びます。':''}延泊・短縮で日程が変わらないときは、チェックアウト日を直すと清掃日も移ります。</p><button class="btn ghost small" data-act="syncnow">今すぐ予約を取り込む</button></div>`+
   (list.map(r=>`<div class="card"><div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span>
    <span class="note">${md(r.checkin)} 〜 ${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>
    <div class="row" style="justify-content:flex-start">${outEdit(r,'o')}</div>
-   <div class="row"><label>宿泊人数 <input type="number" min="1" max="30" id="g-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label>
+   <div class="row"><label>宿泊人数 <input type="number" min="1" max="30" id="g-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label>${czSel(r,'z')}
    <label>タオル追加 <input type="number" min="0" max="30" id="t-${r.id}" data-act="towel" data-id="${r.id}" value="${r.towelAdd||''}" style="width:4em" placeholder="0"> 枚</label>
    ${r.source==='manual'?`<button class="btn ghost small" data-act="delres" data-id="${r.id}">削除</button>`:''}</div></div>`).join('')||'<p class="empty">今後の予約はありません。</p>')+
   `<div class="sect"><button class="btn ghost" data-act="addres">予約を手入力で追加</button></div>`;
@@ -571,6 +581,7 @@ function addResDlg(){
   <label>チェックイン <input type="date" id="nr-in" value="${add(TODAY,1)}"></label>
   <label>泊数 <input type="number" id="nr-n" min="1" value="1" style="width:5em"></label>
   <label>人数 <input type="number" id="nr-g" min="1" value="2" style="width:5em"></label>
+  ${S.hasCz?`<label>添い寝（人数のうち、寝具のいらない子ども） <select id="nr-z">${[0,1,2,3,4].map(v=>`<option value="${v}">${v?v+'名':'なし'}</option>`).join('')}</select></label>`:''}
   <div class="row" style="justify-content:flex-end"><button class="btn ghost small" data-act="close">やめる</button><button class="btn" data-act="saveres">追加</button></div>`);
 }
 function stockDlg(id){
@@ -608,7 +619,7 @@ function ownerCal(){
     const stay=S.reservations.find(r=>r.checkin<=ds&&r.checkout>ds);
     const cs=cl.filter(x=>x.date===ds&&vis(x));
     const sd=S.reservations.some(o=>o.checkout===ds&&S.reservations.some(i=>i!==o&&i.propertyId===o.propertyId&&i.checkin===ds));
-    cells+=`<button class="cd ${stay?'occ '+stay.source:''} ${ds===TODAY?'today':''}" data-act="cday" data-v="${ds}"><span class="dn">${d}</span>${sd?'<span class="sdl">当日IN</span>':''}${stay&&stay.checkin===ds?`<span class="g">${stay.guests??'?'}名</span>`:''}${cs.map((x,i)=>`<i class="dot" style="right:${4+i*12}px;${x.c.staffId?`background:${scol(x.c.staffId)}`:'border:2px solid var(--danger)'}"></i>`).join('')}</button>`}
+    cells+=`<button class="cd ${stay?'occ '+stay.source:''} ${ds===TODAY?'today':''}" data-act="cday" data-v="${ds}"><span class="dn">${d}</span>${sd?'<span class="sdl">当日IN</span>':''}${stay&&stay.checkin===ds?`<span class="g">${stay.guests??'?'}名${stay.cosleep?`<small style="font-weight:400">添${stay.cosleep}</small>`:''}</span>`:''}${cs.map((x,i)=>`<i class="dot" style="right:${4+i*12}px;${x.c.staffId?`background:${scol(x.c.staffId)}`:'border:2px solid var(--danger)'}"></i>`).join('')}</button>`}
   return monNav(b,'のカレンダー').replace(/data-act="mon"/g,'data-act="cmon"')+`<div class="cal">${[...'日月火水木金土'].map(w=>`<div class="cw">${w}</div>`).join('')}${cells}</div>
   <div class="legend"><span><i class="sw airbnb"></i>Airbnb宿泊</span><span><i class="sw booking"></i>Booking宿泊</span><span><i class="sw manual"></i>手入力</span><span><span class="sdl">当日IN</span>出る日に次の人が入る</span><span><i class="dot" style="border:2px solid var(--danger)"></i>清掃・未担当</span>${S.staff.filter(s=>ui.role!=='staff'||s.id===ui.staff).map(s=>`<span><i class="dot" style="background:${scol(s.id)}"></i>${h(s.name)}</span>`).join('')}</div>
   <p class="note">日付をタップすると、宿泊人数と清掃の担当が見られます。</p>`;
@@ -619,7 +630,7 @@ function dayDlg(ds){
   const cl=cleanings().filter(x=>x.date===ds&&vis(x));
   const ed=ME.role==='owner'&&ui.role==='owner';
   const head=r=>`<div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span><span class="note">${md(r.checkin)}〜${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>`;
-  const edit=r=>`<div class="row" style="justify-content:flex-start"><label>宿泊人数 <input type="number" min="1" max="30" id="dg-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label></div><div class="row" style="justify-content:flex-start">${outEdit(r,'do')}</div>`;
+  const edit=r=>`<div class="row" style="justify-content:flex-start"><label>宿泊人数 <input type="number" min="1" max="30" id="dg-${r.id}" data-act="guests" data-id="${r.id}" value="${r.guests??''}" style="width:5em" placeholder="未入力"> 名</label>${czSel(r,'dz')}</div><div class="row" style="justify-content:flex-start">${outEdit(r,'do')}</div>`;
   const sameDay=r=>outs.some(o=>o.propertyId===r.propertyId);
   // チェックインと、その人のための清掃は同じ内容なので1枚にまとめる（2026-12-13 社長）
   const who=x=>ed?`担当 ${assignSel(x,'das')}`:`担当：<b>${x.c.staffId?h(nameOf(x.c.staffId)||'—'):'<span class="missing">未担当</span>'}</b>`;
@@ -628,11 +639,11 @@ function dayDlg(ds){
   const used=new Set();
   const inCard=r=>{const x=cl.find(x=>x.next&&x.next.id===r.id);if(x)used.add(x);const sp=supplies(r);
    return `<div class="card ci-card"><div class="row"><b style="color:var(--accent)">チェックイン</b>${sameDay(r)?'<span class="sdl">当日IN</span>':''}</div>${head(r)}
-   <div><span class="big">${r.guests??'?'}</span> 名${r.guests?'':' <span class="missing">人数未入力</span>'}</div>
-   ${sp?`<div class="supp">タオル <b>${sp.towel}</b>枚${r.towelAdd?`<span class="add">（追加${r.towelAdd}含む）</span>`:''}・水 <b>${sp.water}</b>本・お菓子 <b>${sp.snack}</b>個</div>`:''}${ed?edit(r):''}${x?cleanRow(x):''}</div>`};
+   <div><span class="big">${r.guests??'?'}</span> 名${zz(r)}${r.guests?'':' <span class="missing">人数未入力</span>'}</div>
+   ${sp?`<div class="supp">${sp.bed!==(r.guests||0)?`寝具 <b>${sp.bed}</b>名分・`:''}タオル <b>${sp.towel}</b>枚${r.towelAdd?`<span class="add">（追加${r.towelAdd}含む）</span>`:''}・水 <b>${sp.water}</b>本・お菓子 <b>${sp.snack}</b>個</div>`:''}${ed?edit(r):''}${x?cleanRow(x):''}</div>`};
   const cleanCard=x=>`<div class="card"><div class="row"><span><span class="prop">${h(prop(x.r.propertyId).name)}</span>　🧹 清掃　${who(x)}</span><span class="pill ${x.status}">${pillTxt[x.status]}</span></div>${facts(x)}<button class="btn ghost small" style="justify-self:start" data-act="detail" data-id="${x.r.id}">清掃の詳細</button></div>`;
-  const midCard=r=>`<div class="card"><div class="row"><span class="note">滞在中</span></div>${head(r)}${ed?edit(r):`<div><b>${r.guests??'?'}</b>名</div>`}</div>`;
-  const outLine=r=>`<div class="co-line"><span>チェックアウト</span><b style="color:var(--ink)">${r.guests??'?'}名</b></div>`;
+  const midCard=r=>`<div class="card"><div class="row"><span class="note">滞在中</span></div>${head(r)}${ed?edit(r):`<div><b>${gtx(r)}</b></div>`}</div>`;
+  const outLine=r=>`<div class="co-line"><span>チェックアウト</span><b style="color:var(--ink)">${gtx(r)}</b></div>`;
   const inHtml=ins.map(inCard).join('');const rest=cl.filter(x=>!used.has(x));
   openDlg(`<div class="dlg-top"><h4>${md(ds)}</h4><button class="btn ghost small" data-act="close">✕ 閉じる</button></div>
   <div class="dsec">${inHtml}${rest.map(cleanCard).join('')}${mids.map(midCard).join('')}${outs.map(outLine).join('')}${all.length||cl.length?'':'<p class="note">宿泊・清掃はありません</p>'}</div>`);
@@ -743,9 +754,9 @@ document.addEventListener('click',async e=>{
   else if(act==='outreset')setOut(id,resOf(id).icalOut);
   else if(act==='addres')addResDlg();
   else if(act==='saveres'){const ci=$('#nr-in').value;if(!ci)return;
-    const r={id:'manual:'+crypto.randomUUID(),propertyId:$('#nr-p').value,source:'manual',checkin:ci,checkout:add(ci,Math.max(1,+$('#nr-n').value||1)),guests:+$('#nr-g').value||null,towelAdd:0};
+    const r={id:'manual:'+crypto.randomUUID(),propertyId:$('#nr-p').value,source:'manual',checkin:ci,checkout:add(ci,Math.max(1,+$('#nr-n').value||1)),guests:+$('#nr-g').value||null,towelAdd:0,cosleep:+($('#nr-z')?.value)||0};
     S.reservations.push(r);dlg.close();render();
-    q(sb.from('reservations').insert({id:r.id,property_id:r.propertyId,source:'manual',checkin:r.checkin,checkout:r.checkout,guests:r.guests}))}
+    q(sb.from('reservations').insert({id:r.id,property_id:r.propertyId,source:'manual',checkin:r.checkin,checkout:r.checkout,guests:r.guests,...(r.cosleep?{cosleep:r.cosleep}:{})}))}
   else if(act==='delres'){S.reservations=S.reservations.filter(r=>r.id!==id);render();q(sb.from('reservations').delete().eq('id',id))}
   else if(act==='addprop'){const {data,error}=await sb.from('properties').insert({name:'新しい物件'}).select().single();
     if(error){toast('追加できませんでした');return}await sb.from('property_secrets').insert({property_id:data.id});await loadAll();render()}
@@ -763,6 +774,9 @@ document.addEventListener('change',async e=>{
   if(act==='assign'){const c=C(id);c.staffId=el.value;c.snapA=c.osnapA=snap(nextOf(resOf(id)));render();if(dlg.open&&ui.redraw)ui.redraw();if(await saveCleaning(id))toast(el.value?`${staff(el.value)?.name||nameOf(el.value)}さんに割り当てました`:'未担当に戻しました')}
   else if(act==='guests'){const r=resOf(id);r.guests=+el.value||null;if(ui.tab!=='res'||ui.role!=='owner')render();if(dlg.open&&ui.redraw)ui.redraw();if(await q(sb.from('reservations').update({guests:r.guests}).eq('id',id)))toast('人数を保存しました')}
   else if(act==='out')setOut(id,el.value,el);
+  else if(act==='cosleep'){const r=resOf(id);const v=Math.max(0,+el.value||0);
+    if(v&&r.guests&&v>=r.guests){toast('添い寝は宿泊人数より少なくしてください（人数は添い寝も含めた全員です）');el.value=r.cosleep||0;return}
+    r.cosleep=v;render();if(dlg.open&&ui.redraw)ui.redraw();if(await q(sb.from('reservations').update({cosleep:v}).eq('id',id)))toast(v?`添い寝${v}名にしました`:'添い寝なしにしました')}
   else if(act==='towel'){const r=resOf(id);r.towelAdd=Math.max(0,+el.value||0);q(sb.from('reservations').update({towel_add:r.towelAdd}).eq('id',id))}
   else if(act==='pname'){const P=prop(id);P.name=el.value.trim()||'物件';q(sb.from('properties').update({name:P.name}).eq('id',id))}
   else if(act==='ical'){const P=prop(id),src=el.dataset.src;P[src]=el.value.trim();
