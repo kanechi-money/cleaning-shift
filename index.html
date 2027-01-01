@@ -214,9 +214,8 @@ async function loadAll(){
   (lw||[]).forEach(l=>{const P=S.properties.find(p=>p.id===l.property_id);if(P)P.low[l.item]={by:l.by,at:l.at}});
   S.staff=(pf||[]).filter(p=>p.role==='staff'&&p.active).map(p=>({id:p.id,name:p.name,props:p.props||[]}));
   S.pending=(pf||[]).filter(p=>p.role==='staff'&&!p.active&&!p.removed).map(p=>({id:p.id,name:p.name}));
-  S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:/^manual:bk/.test(r.id)?'booking':r.source,fromMail:/^manual:bk/.test(r.id),checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0,cosleep:r.cosleep||0}));
-  // 添い寝の列（reservations.cosleep）がデータベースにできるまでは、添い寝の欄を出さない
-  S.hasCz=(rs||[]).some(r=>'cosleep' in r);
+  S.reservations=(rs||[]).map(r=>({id:r.id,propertyId:r.property_id,source:/^manual:bk/.test(r.id)?'booking':r.source,fromMail:/^manual:bk/.test(r.id),checkin:r.checkin,checkout:r.checkout,guests:r.guests,towelAdd:r.towel_add||0}));
+  S.reservations.forEach(r=>{r.cosleep=czOf(r)});
   S.cleanings={};(cl||[]).forEach(c=>{S.cleanings[c.reservation_id]={...(c.data||{}),staffId:c.staff_id||'',doneAt:c.done_at||null}});
   (tk||[]).forEach(t=>{const id=typeof t==='string'?t:t.taken_cleanings;if(id&&!S.cleanings[id])S.cleanings[id]={staffId:'other',doneAt:null}});
   // Booking.com は取り込みのたびに予約の番号（UID）が変わることがあり、そのたびに別の予約として作り直される。
@@ -228,7 +227,6 @@ async function loadAll(){
     if(!L.length)return;const fix={};
     if(r.guests==null){const o=L.find(o=>o.guests!=null);if(o)r.guests=fix.guests=o.guests}
     if(!r.towelAdd){const o=L.find(o=>o.towel_add);if(o)r.towelAdd=fix.towel_add=o.towel_add}
-    if(!r.cosleep){const o=L.find(o=>o.cosleep);if(o)r.cosleep=fix.cosleep=o.cosleep}
     if(!S.cleanings[r.id]){const o=L.find(o=>S.cleanings[o.id]&&S.cleanings[o.id].staffId!=='other');if(o){S.cleanings[r.id]={...S.cleanings[o.id]};carryC.push(r.id)}}
     if(Object.keys(fix).length)carryR.push([r.id,fix]);
   });
@@ -248,7 +246,6 @@ async function loadAll(){
       const fix={};
       if(a.guests==null&&r.guests!=null)a.guests=fix.guests=r.guests;
       if(!a.towelAdd&&r.towelAdd)a.towelAdd=fix.towel_add=r.towelAdd;
-      if(!a.cosleep&&r.cosleep)a.cosleep=fix.cosleep=r.cosleep;
       if(Object.keys(fix).length)carryR.push([a.id,fix]);
       const bc=S.cleanings[r.id];
       if(bc&&!S.cleanings[a.id]&&bc.staffId!=='other'){S.cleanings[a.id]={...bc};carryC.push(a.id)}
@@ -270,6 +267,20 @@ async function loadAll(){
 // そこで、Gmailから届く Booking の予約メール（booking_mails。キャンセルされていない物）を正として、
 // カレンダーから消えた予約を「manual:bk予約番号」の行で立て直す（手入力の行なので取り込みで消えない。画面では Booking と表示）。
 // チェックアウト日は、消えた細切れの行をつなげて決める（なければ問い合わせメールの日付、それもなければ1泊。あとで手で直せる）
+// 添い寝の人数は、物件の refs（撮影の見本をしまっている欄）の中の __cosleep に保存する（2027-01-01。列を足さずに済む・スタッフも読める）
+// Booking は取り込みで予約の番号が変わるので、番号ではなくチェックイン日で覚える
+const czKey=r=>r.source==='booking'?'bk:'+r.checkin:r.id;
+const czOf=r=>+((S.properties.find(p=>p.id===r.propertyId)?.refs||{}).__cosleep||{})[czKey(r)]?.n||0;
+async function saveCz(r,v){
+  const P=S.properties.find(p=>p.id===r.propertyId);if(!P)return false;
+  const {data,error}=await sb.from('properties').select('refs').eq('id',P.id).single(); // 最新を読んでから足す（見本の写真を消さない）
+  if(error){console.error(error);toast('保存できませんでした。通信を確認してください');await loadAll();render();return false}
+  const refs={...(data.refs||{})},m={...(refs.__cosleep||{})};
+  Object.keys(m).forEach(k=>{if(m[k].d<add(TODAY,-120))delete m[k]}); // 古い分は片づける
+  if(v)m[czKey(r)]={n:v,d:r.checkin};else delete m[czKey(r)];
+  refs.__cosleep=m;P.refs=refs;
+  return q(sb.from('properties').update({refs}).eq('id',P.id));
+}
 async function reviveBooking(old,mails,quotes){
   const air=S.reservations.filter(r=>r.source==='airbnb');
   const onAir=o=>air.some(a=>a.propertyId===o.property_id&&a.checkin<o.checkout&&o.checkin<a.checkout);
@@ -293,10 +304,11 @@ async function reviveBooking(old,mails,quotes){
     const prop0=used[0]?.property_id||(S.properties.length===1?S.properties[0].id:null);if(!prop0)continue;
     if(S.reservations.some(r=>r.propertyId===prop0&&r.checkin<out&&m.checkin<r.checkout))continue; // ほかの予約と重なるなら触らない
     used.sort((a,b)=>(a.updated_at||'')<(b.updated_at||'')?1:-1);
-    const g=used.find(o=>o.guests!=null)?.guests??null,t=used.find(o=>o.towel_add)?.towel_add||0,cz=used.find(o=>o.cosleep)?.cosleep||0;
-    const {error}=await sb.from('reservations').upsert({id,property_id:prop0,source:'manual',checkin:m.checkin,checkout:out,guests:g,towel_add:t,...(cz?{cosleep:cz}:{}),cancelled:false});
+    const g=used.find(o=>o.guests!=null)?.guests??null,t=used.find(o=>o.towel_add)?.towel_add||0;
+    const {error}=await sb.from('reservations').upsert({id,property_id:prop0,source:'manual',checkin:m.checkin,checkout:out,guests:g,towel_add:t,cancelled:false});
     if(error){console.error(error);continue}
-    S.reservations.push({id,propertyId:prop0,source:'booking',fromMail:true,checkin:m.checkin,checkout:out,guests:g,towelAdd:t,cosleep:cz});
+    S.reservations.push({id,propertyId:prop0,source:'booking',fromMail:true,checkin:m.checkin,checkout:out,guests:g,towelAdd:t});
+    {const nr=S.reservations[S.reservations.length-1];nr.cosleep=czOf(nr)}
     const oc=used.map(o=>S.cleanings[o.id]).find(c=>c&&c.staffId&&c.staffId!=='other')||used.map(o=>S.cleanings[o.id]).find(Boolean);
     if(oc&&!S.cleanings[id]){S.cleanings[id]={...oc};await sb.from('cleanings').upsert(cleaningRow(id))}
   }
@@ -415,7 +427,7 @@ function supplies(r){
     bed:Math.max(0,g-(r.cosleep||0))};
 }
 // 添い寝の人数を選ぶ欄（なし・1〜4）
-const czSel=(r,pre)=>!S.hasCz?'':`<label>添い寝 <select id="${pre}-${r.id}" data-act="cosleep" data-id="${r.id}">${[0,1,2,3,4].map(v=>`<option value="${v}" ${(r.cosleep||0)===v?'selected':''}>${v?v+'名':'なし'}</option>`).join('')}</select></label>`;
+const czSel=(r,pre)=>`<label>添い寝 <select id="${pre}-${r.id}" data-act="cosleep" data-id="${r.id}">${[0,1,2,3,4].map(v=>`<option value="${v}" ${(r.cosleep||0)===v?'selected':''}>${v?v+'名':'なし'}</option>`).join('')}</select></label>`;
 function facts(x){
   const r=x.r,n=x.next;
   const prep=n?`<div class="prep"><span class="lbl">次の準備</span><b>${n.guests??'?'}</b>名分${zz(n)}・<b>${diff(n.checkin,n.checkout)}</b>泊　${n.checkin===x.date?'<span class="same">当日IN</span>':`${md(n.checkin)} IN`}${n.guests?'':' <span class="missing">人数未入力</span>'}</div>`:'<div class="prep note">次の予約はまだありません</div>';
@@ -469,7 +481,7 @@ function alertsHtml(){
 }
 function ownerRes(){
   const list=S.reservations.filter(r=>r.checkout>=TODAY).sort((a,b)=>a.checkin<b.checkin?-1:1);
-  return `<div class="row" style="margin-top:16px"><p class="note" style="margin:0">カレンダーには人数が入らないので、ここで入力します。スタッフ画面にも表示されます。${S.hasCz?'宿泊人数は添い寝の子どもも入れた全員の数で、そのうち寝具のいらない人数を「添い寝」で選びます。':''}延泊・短縮で日程が変わらないときは、チェックアウト日を直すと清掃日も移ります。</p><button class="btn ghost small" data-act="syncnow">今すぐ予約を取り込む</button></div>`+
+  return `<div class="row" style="margin-top:16px"><p class="note" style="margin:0">カレンダーには人数が入らないので、ここで入力します。スタッフ画面にも表示されます。宿泊人数は添い寝の子どもも入れた全員の数で、そのうち寝具のいらない人数を「添い寝」で選びます。延泊・短縮で日程が変わらないときは、チェックアウト日を直すと清掃日も移ります。</p><button class="btn ghost small" data-act="syncnow">今すぐ予約を取り込む</button></div>`+
   (list.map(r=>`<div class="card"><div class="row"><span><span class="prop">${h(prop(r.propertyId).name)}</span> <span class="chip ${r.source}">${SRC[r.source]}</span></span>
    <span class="note">${md(r.checkin)} 〜 ${md(r.checkout)}・${diff(r.checkin,r.checkout)}泊</span></div>
    <div class="row" style="justify-content:flex-start">${outEdit(r,'o')}</div>
@@ -581,7 +593,7 @@ function addResDlg(){
   <label>チェックイン <input type="date" id="nr-in" value="${add(TODAY,1)}"></label>
   <label>泊数 <input type="number" id="nr-n" min="1" value="1" style="width:5em"></label>
   <label>人数 <input type="number" id="nr-g" min="1" value="2" style="width:5em"></label>
-  ${S.hasCz?`<label>添い寝（人数のうち、寝具のいらない子ども） <select id="nr-z">${[0,1,2,3,4].map(v=>`<option value="${v}">${v?v+'名':'なし'}</option>`).join('')}</select></label>`:''}
+  <label>添い寝（人数のうち、寝具のいらない子ども） <select id="nr-z">${[0,1,2,3,4].map(v=>`<option value="${v}">${v?v+'名':'なし'}</option>`).join('')}</select></label>
   <div class="row" style="justify-content:flex-end"><button class="btn ghost small" data-act="close">やめる</button><button class="btn" data-act="saveres">追加</button></div>`);
 }
 function stockDlg(id){
@@ -755,8 +767,9 @@ document.addEventListener('click',async e=>{
   else if(act==='addres')addResDlg();
   else if(act==='saveres'){const ci=$('#nr-in').value;if(!ci)return;
     const r={id:'manual:'+crypto.randomUUID(),propertyId:$('#nr-p').value,source:'manual',checkin:ci,checkout:add(ci,Math.max(1,+$('#nr-n').value||1)),guests:+$('#nr-g').value||null,towelAdd:0,cosleep:+($('#nr-z')?.value)||0};
+    if(r.cosleep&&r.guests&&r.cosleep>=r.guests){toast('添い寝は宿泊人数より少なくしてください（人数は添い寝も含めた全員です）');return}
     S.reservations.push(r);dlg.close();render();
-    q(sb.from('reservations').insert({id:r.id,property_id:r.propertyId,source:'manual',checkin:r.checkin,checkout:r.checkout,guests:r.guests,...(r.cosleep?{cosleep:r.cosleep}:{})}))}
+    if(await q(sb.from('reservations').insert({id:r.id,property_id:r.propertyId,source:'manual',checkin:r.checkin,checkout:r.checkout,guests:r.guests}))&&r.cosleep)await saveCz(r,r.cosleep)}
   else if(act==='delres'){S.reservations=S.reservations.filter(r=>r.id!==id);render();q(sb.from('reservations').delete().eq('id',id))}
   else if(act==='addprop'){const {data,error}=await sb.from('properties').insert({name:'新しい物件'}).select().single();
     if(error){toast('追加できませんでした');return}await sb.from('property_secrets').insert({property_id:data.id});await loadAll();render()}
@@ -776,7 +789,7 @@ document.addEventListener('change',async e=>{
   else if(act==='out')setOut(id,el.value,el);
   else if(act==='cosleep'){const r=resOf(id);const v=Math.max(0,+el.value||0);
     if(v&&r.guests&&v>=r.guests){toast('添い寝は宿泊人数より少なくしてください（人数は添い寝も含めた全員です）');el.value=r.cosleep||0;return}
-    r.cosleep=v;render();if(dlg.open&&ui.redraw)ui.redraw();if(await q(sb.from('reservations').update({cosleep:v}).eq('id',id)))toast(v?`添い寝${v}名にしました`:'添い寝なしにしました')}
+    r.cosleep=v;render();if(dlg.open&&ui.redraw)ui.redraw();if(await saveCz(r,v))toast(v?`添い寝${v}名にしました`:'添い寝なしにしました')}
   else if(act==='towel'){const r=resOf(id);r.towelAdd=Math.max(0,+el.value||0);q(sb.from('reservations').update({towel_add:r.towelAdd}).eq('id',id))}
   else if(act==='pname'){const P=prop(id);P.name=el.value.trim()||'物件';q(sb.from('properties').update({name:P.name}).eq('id',id))}
   else if(act==='ical'){const P=prop(id),src=el.dataset.src;P[src]=el.value.trim();
